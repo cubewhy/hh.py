@@ -364,12 +364,7 @@ def cmd_sloppy(_args: list[str], payload: str) -> int:
     return 0
 
 
-@tool(
-    "replace",
-    "replace [-a|--all] [-r|--regex] <path> <old> <new>",
-    "Quick inline single (or --all) literal/regex replacement (echoes context).",
-)
-def cmd_replace(args: list[str], _payload: str) -> int:
+def _parse_replace_args(args: list[str]) -> tuple[bool, bool, list[str]]:
     replace_all = False
     use_regex = False
     pos: list[str] = []
@@ -388,7 +383,106 @@ def cmd_replace(args: list[str], _payload: str) -> int:
         else:
             pos.extend(args[i:])
             break
+    return replace_all, use_regex, pos
 
+
+def _apply_regex_replace(
+    p: Path,
+    path_str: str,
+    content: str,
+    f_lines: list[str],
+    old: str,
+    new: str,
+    replace_all: bool,
+) -> tuple[str | None, int, list[tuple[int, int]]]:
+    try:
+        pattern = re.compile(old)
+    except re.error as err:
+        fail(f"ERROR: invalid regex '{old}': {err}")
+        return None, 0, []
+    matches = list(pattern.finditer(content))
+    if not matches:
+        fail(f"ERROR: regex /{old}/ not found in '{path_str}'.")
+        return None, 0, []
+    if len(matches) > 1 and not replace_all:
+        fail(
+            f"ERROR: regex /{old}/ matched {len(matches)} times in '{path_str}' "
+            "(pass --all or tighten pattern)."
+        )
+        hit_lines = [content[: m.start()].count("\n") + 1 for m in matches]
+        echo_line_list(p, f_lines, hit_lines, label=f"{len(matches)} regex matches")
+        return None, 0, []
+    parts: list[str] = []
+    edited_ranges: list[tuple[int, int]] = []
+    last = 0
+    delta = 0
+    try:
+        for m in matches:
+            rep = m.expand(new)
+            parts.append(content[last : m.start()])
+            parts.append(rep)
+            start_1 = content[: m.start()].count("\n") + 1 + delta
+            end_1 = start_1 + rep.count("\n")
+            edited_ranges.append((start_1, end_1))
+            delta += rep.count("\n") - m.group(0).count("\n")
+            last = m.end()
+    except re.error as err:
+        fail(f"ERROR: invalid replacement template '{new}': {err}")
+        return None, 0, []
+    parts.append(content[last:])
+    return "".join(parts), len(matches), edited_ranges
+
+
+def _apply_literal_replace(
+    p: Path,
+    path_str: str,
+    content: str,
+    f_lines: list[str],
+    old: str,
+    new: str,
+    replace_all: bool,
+) -> tuple[str | None, int, list[tuple[int, int]]]:
+    count = content.count(old)
+    if count == 0:
+        fail(f"ERROR: text not found in '{path_str}'.")
+        echo_fuzzy_hint(p, f_lines, old.splitlines(), ctx=2)
+        return None, 0, []
+    if count > 1 and not replace_all:
+        fail(
+            f"ERROR: text matched {count} times in '{path_str}' "
+            "(pass --all or add context)."
+        )
+        echo_line_list(
+            p,
+            f_lines,
+            find_occurrence_lines(content, old),
+            label=f"{count} matches",
+        )
+        return None, 0, []
+    parts: list[str] = []
+    edited_ranges: list[tuple[int, int]] = []
+    last = 0
+    delta = 0
+    for _ in range(count) if replace_all else range(1):
+        idx = content.find(old, last)
+        parts.append(content[last:idx])
+        parts.append(new)
+        start_1 = content[:idx].count("\n") + 1 + delta
+        end_1 = start_1 + new.count("\n")
+        edited_ranges.append((start_1, end_1))
+        delta += new.count("\n") - old.count("\n")
+        last = idx + len(old)
+    parts.append(content[last:])
+    return "".join(parts), count, edited_ranges
+
+
+@tool(
+    "replace",
+    "replace [-a|--all] [-r|--regex] <path> <old> <new>",
+    "Quick inline single (or --all) literal/regex replacement (echoes context).",
+)
+def cmd_replace(args: list[str], _payload: str) -> int:
+    replace_all, use_regex, pos = _parse_replace_args(args)
     if len(pos) != 3:
         return fail("Usage: replace [-a|--all] [-r|--regex] <path> <old> <new>")
     path_str, old, new = pos
@@ -400,75 +494,16 @@ def cmd_replace(args: list[str], _payload: str) -> int:
 
     content, eol = read_text_with_eol(p)
     f_lines = content.splitlines()
-    edited_ranges: list[tuple[int, int]] = []
-
     if use_regex:
-        try:
-            pattern = re.compile(old)
-        except re.error as err:
-            return fail(f"ERROR: invalid regex '{old}': {err}")
-        matches = list(pattern.finditer(content))
-        if not matches:
-            return fail(f"ERROR: regex /{old}/ not found in '{path_str}'.")
-        if len(matches) > 1 and not replace_all:
-            rc = fail(
-                f"ERROR: regex /{old}/ matched {len(matches)} times in '{path_str}' "
-                "(pass --all or tighten pattern)."
-            )
-            hit_lines = [content[: m.start()].count("\n") + 1 for m in matches]
-            echo_line_list(p, f_lines, hit_lines, label=f"{len(matches)} regex matches")
-            return rc
-        parts: list[str] = []
-        last = 0
-        delta = 0
-        try:
-            for m in matches:
-                rep = m.expand(new)
-                parts.append(content[last : m.start()])
-                parts.append(rep)
-                start_1 = content[: m.start()].count("\n") + 1 + delta
-                end_1 = start_1 + rep.count("\n")
-                edited_ranges.append((start_1, end_1))
-                delta += rep.count("\n") - m.group(0).count("\n")
-                last = m.end()
-        except re.error as err:
-            return fail(f"ERROR: invalid replacement template '{new}': {err}")
-        parts.append(content[last:])
-        new_content = "".join(parts)
-        count = len(matches)
+        new_content, count, edited_ranges = _apply_regex_replace(
+            p, path_str, content, f_lines, old, new, replace_all
+        )
     else:
-        count = content.count(old)
-        if count == 0:
-            rc = fail(f"ERROR: text not found in '{path_str}'.")
-            echo_fuzzy_hint(p, f_lines, old.splitlines(), ctx=2)
-            return rc
-        if count > 1 and not replace_all:
-            rc = fail(
-                f"ERROR: text matched {count} times in '{path_str}' "
-                "(pass --all or add context)."
-            )
-            echo_line_list(
-                p,
-                f_lines,
-                find_occurrence_lines(content, old),
-                label=f"{count} matches",
-            )
-            return rc
-        parts = []
-        last = 0
-        delta = 0
-        targets = range(count) if replace_all else range(1)
-        for _ in targets:
-            idx = content.find(old, last)
-            parts.append(content[last:idx])
-            parts.append(new)
-            start_1 = content[:idx].count("\n") + 1 + delta
-            end_1 = start_1 + new.count("\n")
-            edited_ranges.append((start_1, end_1))
-            delta += new.count("\n") - old.count("\n")
-            last = idx + len(old)
-        parts.append(content[last:])
-        new_content = "".join(parts)
+        new_content, count, edited_ranges = _apply_literal_replace(
+            p, path_str, content, f_lines, old, new, replace_all
+        )
+    if new_content is None:
+        return 1
 
     write_text_with_eol(p, new_content, eol)
     risk = f"BULK ({count} hits)" if (replace_all and count > 1) else ""
@@ -530,24 +565,9 @@ def parse_hash_ref(
     return lineno, None
 
 
-@tool(
-    "hashline",
-    "hashline <path> <<'EOF' ...",
-    "Edit by line#hash anchors (REPLACE / AFTER / BEFORE / DELETE; echoes context).",
-)
-def cmd_hashline(args: list[str], payload: str) -> int:
-    if len(args) != 1:
-        return fail("Usage: hashline <path> <<'EOF' ... EOF")
-    p = Path(args[0])
-    if not p.is_file():
-        return fail(f"ERROR: '{p}' is not a readable file (use `write` for new files).")
-
-    content, eol = read_text_with_eol(p)
-    had_nl = content.endswith("\n")
-    lines = content.splitlines()
-    if not lines:
-        return fail(f"ERROR: '{p}' is empty (use `write` to populate it).")
-
+def _parse_hashline_edits(
+    p: Path, payload: str, lines: list[str]
+) -> tuple[list[tuple[int, int, list[str], int]] | None, str | None]:
     raw_lines = payload.replace("\r\n", "\n").splitlines()
     edits: list[tuple[int, int, list[str], int]] = []
     i = 0
@@ -559,22 +579,22 @@ def cmd_hashline(args: list[str], payload: str) -> int:
             continue
         parts = header.split(None, 1)
         if len(parts) != 2:
-            return fail(f"ERROR: invalid hashline directive '{header}'.")
+            return None, f"ERROR: invalid hashline directive '{header}'."
         op, spec = parts[0].upper(), parts[1].strip()
         m = HASH_RANGE_RE.fullmatch(spec)
         if not m:
-            return fail(f"ERROR: invalid line#hash spec '{spec}' in '{header}'.")
+            return None, f"ERROR: invalid line#hash spec '{spec}' in '{header}'."
         start_ln, err = parse_hash_ref(p, m.group(1), lines)
         if err or start_ln is None:
-            return fail(f"ERROR [{op} {spec}]: {err}")
+            return None, f"ERROR [{op} {spec}]: {err}"
         if m.group(2):
             end_ln, err = parse_hash_ref(p, m.group(2), lines)
             if err or end_ln is None:
-                return fail(f"ERROR [{op} {spec}]: {err}")
+                return None, f"ERROR [{op} {spec}]: {err}"
         else:
             end_ln = start_ln
         if end_ln < start_ln:
-            return fail(f"ERROR [{op} {spec}]: range end precedes start.")
+            return None, f"ERROR [{op} {spec}]: range end precedes start."
 
         if op == "DELETE":
             edits.append((start_ln - 1, end_ln, [], order))
@@ -582,9 +602,9 @@ def cmd_hashline(args: list[str], payload: str) -> int:
             continue
 
         if op in ("AFTER", "BEFORE") and m.group(2):
-            return fail(f"ERROR [{op} {spec}]: {op} takes a single line#hash.")
+            return None, f"ERROR [{op} {spec}]: {op} takes a single line#hash."
         if op not in ("REPLACE", "AFTER", "BEFORE"):
-            return fail(f"ERROR: unknown hashline op '{op}'.")
+            return None, f"ERROR: unknown hashline op '{op}'."
 
         body: list[str] = []
         closed = False
@@ -596,7 +616,7 @@ def cmd_hashline(args: list[str], payload: str) -> int:
             body.append(raw_lines[i])
             i += 1
         if not closed:
-            return fail(f"ERROR [{op} {spec}]: missing 'END' terminator.")
+            return None, f"ERROR [{op} {spec}]: missing 'END' terminator."
 
         if op == "REPLACE":
             edits.append((start_ln - 1, end_ln, body, order))
@@ -607,16 +627,23 @@ def cmd_hashline(args: list[str], payload: str) -> int:
         order += 1
 
     if not edits:
-        return fail("ERROR: no hashline operations found.")
+        return None, "ERROR: no hashline operations found."
 
     edits.sort(key=lambda e: (e[0], e[1], e[3]))
     for prev, curr in zip(edits, edits[1:]):
         if prev[1] > curr[0]:
-            return fail(
+            return None, (
                 f"ERROR: overlapping hashline edits near lines "
                 f"{prev[0] + 1}-{prev[1]} and {curr[0] + 1}-{curr[1]}."
             )
+    return edits, None
 
+
+def _apply_hashline_edits(
+    lines: list[str],
+    edits: list[tuple[int, int, list[str], int]],
+    had_nl: bool,
+) -> tuple[str, list[tuple[int, int]]]:
     new_ranges: list[tuple[int, int]] = []
     delta = 0
     for lo, hi, body, _ in edits:
@@ -635,6 +662,32 @@ def cmd_hashline(args: list[str], payload: str) -> int:
     new_content = "\n".join(updated)
     if updated and (had_nl or touched_eof):
         new_content += "\n"
+    return new_content, new_ranges
+
+
+@tool(
+    "hashline",
+    "hashline <path> <<'EOF' ...",
+    "Edit by line#hash anchors (REPLACE / AFTER / BEFORE / DELETE; echoes context).",
+)
+def cmd_hashline(args: list[str], payload: str) -> int:
+    if len(args) != 1:
+        return fail("Usage: hashline <path> <<'EOF' ... EOF")
+    p = Path(args[0])
+    if not p.is_file():
+        return fail(f"ERROR: '{p}' is not a readable file (use `write` for new files).")
+
+    content, eol = read_text_with_eol(p)
+    had_nl = content.endswith("\n")
+    lines = content.splitlines()
+    if not lines:
+        return fail(f"ERROR: '{p}' is empty (use `write` to populate it).")
+
+    edits, err = _parse_hashline_edits(p, payload, lines)
+    if err or edits is None:
+        return fail(err or "ERROR: failed to parse hashline edits.")
+
+    new_content, new_ranges = _apply_hashline_edits(lines, edits, had_nl)
     write_text_with_eol(p, new_content, eol)
     print(f"OK: applied {len(edits)} hashline edit(s) to {p}")
     HUMAN.record_change(str(p), "modified", content, new_content, tool_name="hashline")

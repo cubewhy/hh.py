@@ -683,6 +683,121 @@ def find_hunk_index(
     return None, "hunk context not found"
 
 
+def _parse_add_file(
+    body: list[str], i: int, p: Path
+) -> tuple[str | None, int, str | None]:
+    new_lines: list[str] = []
+    while i < len(body) and not body[i].startswith("*** "):
+        ln = body[i]
+        if not ln.startswith("+"):
+            return None, i, f"ERROR [Add {p}]: expected '+' prefix, got {ln!r}."
+        new_lines.append(ln[1:])
+        i += 1
+    text = ("\n".join(new_lines) + "\n") if new_lines else ""
+    return text, i, None
+
+
+def _parse_update_hunks(
+    body: list[str], i: int, src: Path
+) -> tuple[list[tuple[str, list[str], list[str], bool]] | None, int, str | None]:
+    hunks: list[tuple[str, list[str], list[str], bool]] = []
+    while i < len(body):
+        if body[i].startswith("*** ") and body[i].strip() != "*** End of File":
+            break
+        if body[i].startswith("@@"):
+            anchor = body[i][2:].strip()
+            i += 1
+        elif not body[i].strip():
+            i += 1
+            continue
+        else:
+            anchor = ""
+        old_chunk: list[str] = []
+        new_chunk: list[str] = []
+        at_eof = False
+        while i < len(body):
+            ln = body[i]
+            if ln.strip() == "*** End of File":
+                at_eof = True
+                i += 1
+                break
+            if ln.startswith("*** ") or ln.startswith("@@"):
+                break
+            i += 1
+            if ln == "":
+                old_chunk.append("")
+                new_chunk.append("")
+            elif ln[0] == " ":
+                old_chunk.append(ln[1:])
+                new_chunk.append(ln[1:])
+            elif ln[0] == "-":
+                old_chunk.append(ln[1:])
+            elif ln[0] == "+":
+                new_chunk.append(ln[1:])
+            else:
+                return None, i, f"ERROR [Update {src}]: invalid hunk line {ln!r}."
+        hunks.append((anchor, old_chunk, new_chunk, at_eof))
+    return hunks, i, None
+
+
+def _apply_update_hunks(
+    src: Path,
+    lines: list[str],
+    hunks: list[tuple[str, list[str], list[str], bool]],
+) -> tuple[list[str] | None, list[tuple[int, int]]]:
+    updated = list(lines)
+    ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for h_idx, (anchor, old_chunk, new_chunk, at_eof) in enumerate(hunks, 1):
+        pos, err = find_hunk_index(updated, old_chunk, cursor, at_eof, anchor)
+        if pos is None:
+            fail(f"ERROR [Update {src} hunk {h_idx}]: {err}.")
+            echo_fuzzy_hint(src, updated, old_chunk)
+            return None, []
+        updated[pos : pos + len(old_chunk)] = new_chunk
+        r_start = pos + 1
+        r_end = r_start + max(0, len(new_chunk) - 1)
+        ranges.append((r_start, r_end))
+        cursor = pos + len(new_chunk)
+    return updated, ranges
+
+
+def _commit_patch_ops(
+    writes: list[
+        tuple[Path, str, str, str, list[tuple[int, int]], Any, str, str | None]
+    ],
+    deletes: list[tuple[Path, Any, bool]],
+) -> None:
+    for p, text, eol, label, ranges, before_txt, action, moved_from in writes:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_text_with_eol(p, text, eol)
+        print(f"OK: {label}")
+        HUMAN.record_change(
+            str(p),
+            action,
+            before_txt,
+            text,
+            tool_name="apply_patch",
+            risk="MOVE" if action == "moved" else "",
+            moved_from=moved_from,
+        )
+        if ranges:
+            echo_edit_context(p, ranges)
+    for p, before_txt, report_del in deletes:
+        if p.exists():
+            p.unlink()
+            print(f"OK: deleted {p}")
+            if report_del:
+                HUMAN.record_change(
+                    str(p),
+                    "deleted",
+                    before_txt,
+                    None,
+                    tool_name="apply_patch",
+                    risk="DELETE",
+                )
+
+
 @tool(
     "apply_patch",
     "apply_patch <<'EOF' ...",
@@ -719,32 +834,24 @@ def cmd_apply_patch(_args: list[str], payload: str) -> int:
             continue
 
         if line.startswith("*** Add File: "):
-            path_str = line[len("*** Add File: ") :].strip()
-            p = Path(path_str)
+            p = Path(line[len("*** Add File: ") :].strip())
             if p.exists():
                 return fail(f"ERROR: Add File target '{p}' already exists.")
-            new_lines: list[str] = []
-            while i < len(body) and not body[i].startswith("*** "):
-                ln = body[i]
-                if not ln.startswith("+"):
-                    return fail(f"ERROR [Add {p}]: expected '+' prefix, got {ln!r}.")
-                new_lines.append(ln[1:])
-                i += 1
-            text = ("\n".join(new_lines) + "\n") if new_lines else ""
+            text, i, err = _parse_add_file(body, i, p)
+            if err or text is None:
+                return fail(err or f"ERROR [Add {p}]: failed to parse.")
             writes.append((p, text, "\n", f"added {p}", [], None, "created", None))
             continue
 
         if line.startswith("*** Delete File: "):
-            path_str = line[len("*** Delete File: ") :].strip()
-            p = Path(path_str)
+            p = Path(line[len("*** Delete File: ") :].strip())
             if not p.is_file():
                 return fail(f"ERROR: Delete File target '{p}' does not exist.")
             deletes.append((p, read_text_for_diff(p), True))
             continue
 
         if line.startswith("*** Update File: "):
-            path_str = line[len("*** Update File: ") :].strip()
-            src = Path(path_str)
+            src = Path(line[len("*** Update File: ") :].strip())
             if not src.is_file():
                 return fail(f"ERROR: Update File target '{src}' does not exist.")
             dst = src
@@ -757,62 +864,15 @@ def cmd_apply_patch(_args: list[str], payload: str) -> int:
             content, eol = read_text_with_eol(src)
             had_nl = content.endswith("\n")
             lines = content.splitlines()
-            cursor = 0
-            hunks: list[tuple[str, list[str], list[str], bool]] = []
-
-            while i < len(body):
-                if body[i].startswith("*** ") and body[i].strip() != "*** End of File":
-                    break
-                if body[i].startswith("@@"):
-                    anchor = body[i][2:].strip()
-                    i += 1
-                elif not body[i].strip():
-                    i += 1
-                    continue
-                else:
-                    anchor = ""
-                old_chunk: list[str] = []
-                new_chunk: list[str] = []
-                at_eof = False
-                while i < len(body):
-                    ln = body[i]
-                    if ln.strip() == "*** End of File":
-                        at_eof = True
-                        i += 1
-                        break
-                    if ln.startswith("*** ") or ln.startswith("@@"):
-                        break
-                    i += 1
-                    if ln == "":
-                        old_chunk.append("")
-                        new_chunk.append("")
-                    elif ln[0] == " ":
-                        old_chunk.append(ln[1:])
-                        new_chunk.append(ln[1:])
-                    elif ln[0] == "-":
-                        old_chunk.append(ln[1:])
-                    elif ln[0] == "+":
-                        new_chunk.append(ln[1:])
-                    else:
-                        return fail(f"ERROR [Update {src}]: invalid hunk line {ln!r}.")
-                hunks.append((anchor, old_chunk, new_chunk, at_eof))
-
+            hunks, i, err = _parse_update_hunks(body, i, src)
+            if err or hunks is None:
+                return fail(err or f"ERROR [Update {src}]: failed to parse hunks.")
             if not hunks:
                 return fail(f"ERROR [Update {src}]: no hunks found.")
 
-            updated = list(lines)
-            ranges: list[tuple[int, int]] = []
-            for h_idx, (anchor, old_chunk, new_chunk, at_eof) in enumerate(hunks, 1):
-                pos, err = find_hunk_index(updated, old_chunk, cursor, at_eof, anchor)
-                if pos is None:
-                    rc = fail(f"ERROR [Update {src} hunk {h_idx}]: {err}.")
-                    echo_fuzzy_hint(src, updated, old_chunk)
-                    return rc
-                updated[pos : pos + len(old_chunk)] = new_chunk
-                r_start = pos + 1
-                r_end = r_start + max(0, len(new_chunk) - 1)
-                ranges.append((r_start, r_end))
-                cursor = pos + len(new_chunk)
+            updated, ranges = _apply_update_hunks(src, lines, hunks)
+            if updated is None:
+                return 1
 
             new_text = "\n".join(updated)
             if updated and (had_nl or not lines):
@@ -840,32 +900,5 @@ def cmd_apply_patch(_args: list[str], payload: str) -> int:
     if not writes and not deletes:
         return fail("ERROR: empty patch.")
 
-    for p, text, eol, label, ranges, before_txt, action, moved_from in writes:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        write_text_with_eol(p, text, eol)
-        print(f"OK: {label}")
-        HUMAN.record_change(
-            str(p),
-            action,
-            before_txt,
-            text,
-            tool_name="apply_patch",
-            risk="MOVE" if action == "moved" else "",
-            moved_from=moved_from,
-        )
-        if ranges:
-            echo_edit_context(p, ranges)
-    for p, before_txt, report_del in deletes:
-        if p.exists():
-            p.unlink()
-            print(f"OK: deleted {p}")
-            if report_del:
-                HUMAN.record_change(
-                    str(p),
-                    "deleted",
-                    before_txt,
-                    None,
-                    tool_name="apply_patch",
-                    risk="DELETE",
-                )
+    _commit_patch_ops(writes, deletes)
     return 0

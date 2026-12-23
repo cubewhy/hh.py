@@ -296,8 +296,9 @@ def cmd_dupes(args: list[str], payload: str) -> int:
         i += 1
 
     files = _iter_code_files(paths)
-    # Map window hash -> list of (label, start_line_1, end_line_1, sample_line)
-    buckets: dict[str, list[tuple[str, int, int, str]]] = defaultdict(list)
+    # Map window hash -> list of (file_idx, norm_idx, label, start_line_1, end_line_1, sample_line)
+    buckets: dict[str, list[tuple[int, int, str, int, int, str]]] = defaultdict(list)
+    file_normed: list[tuple[str, list[tuple[int, str]]]] = []
 
     for fpath in files:
         try:
@@ -311,44 +312,107 @@ def cmd_dupes(args: list[str], payload: str) -> int:
                 normed.append((lineno, nl))
         if len(normed) < min_lines:
             continue
+        fidx = len(file_normed)
         label = _rel_label(fpath)
+        file_normed.append((label, normed))
         for idx in range(len(normed) - min_lines + 1):
             chunk = normed[idx : idx + min_lines]
             digest = hashlib.sha1("\n".join(c[1] for c in chunk).encode("utf-8")).hexdigest()[:12]
-            buckets[digest].append((label, chunk[0][0], chunk[-1][0], chunk[0][1]))
+            buckets[digest].append((fidx, idx, label, chunk[0][0], chunk[-1][0], chunk[0][1]))
 
-    groups = []
-    seen_pairs: set[tuple[tuple[str, int], ...]] = set()
+    # Extend matching pairs greedily and merge adjacent/overlapping spans.
+    seen_ranges: set[tuple[int, int, int]] = set()
+    # Canonical group signature -> (length, digest, list of (label, start_1, end_1, sample))
+    groups: list[tuple[int, str, list[tuple[str, int, int, str]]]] = []
+
     for digest, locs in buckets.items():
         if len(locs) < 2:
             continue
-        # Deduplicate overlapping windows from the exact same file & adjacent lines
-        deduped: list[tuple[str, int, int, str]] = []
-        for loc in locs:
-            if any(
-                loc[0] == prev[0] and abs(loc[1] - prev[1]) < min_lines
-                for prev in deduped
-            ):
+        # Only start a merged span from each unique anchor list if not already covered.
+        if any(
+            (fidx, nidx, nidx + min_lines) in seen_ranges
+            for fidx, nidx, *_ in locs
+        ):
+            continue
+
+        # Sort deterministically by file and line index.
+        ordered = sorted(locs, key=lambda x: (x[0], x[1]))
+        # Deduplicate overlapping windows inside the exact same file.
+        seed: list[tuple[int, int, str, int, int, str]] = []
+        for loc in ordered:
+            if any(loc[0] == prev[0] and abs(loc[1] - prev[1]) < min_lines for prev in seed):
                 continue
-            deduped.append(loc)
-        if len(deduped) < 2:
+            seed.append(loc)
+        if len(seed) < 2:
             continue
-        key = tuple(sorted((d[0], d[1]) for d in deduped))
-        if key in seen_pairs:
+
+        # Extend the shared normalized block forward as far as all occurrences agree.
+        ext = min_lines
+        while True:
+            ref_fidx, ref_nidx = seed[0][0], seed[0][1]
+            ref_normed = file_normed[ref_fidx][1]
+            if ref_nidx + ext >= len(ref_normed):
+                break
+            nxt = ref_normed[ref_nidx + ext][1]
+            if all(
+                s[1] + ext < len(file_normed[s[0]][1])
+                and file_normed[s[0]][1][s[1] + ext][1] == nxt
+                for s in seed[1:]
+            ):
+                ext += 1
+            else:
+                break
+
+        # Also extend backward so we never report a suffix of an already-matched block.
+        back = 0
+        while True:
+            if any(s[1] - back - 1 < 0 for s in seed):
+                break
+            ref_prev = file_normed[seed[0][0]][1][seed[0][1] - back - 1][1]
+            if all(
+                file_normed[s[0]][1][s[1] - back - 1][1] == ref_prev
+                for s in seed[1:]
+            ):
+                back += 1
+            else:
+                break
+
+        merged_locs: list[tuple[str, int, int, str]] = []
+        sig_parts: list[tuple[int, int, int]] = []
+        for fidx, nidx, label, _, _, _ in seed:
+            normed = file_normed[fidx][1]
+            s_idx = nidx - back
+            e_idx = nidx + ext - 1
+            merged_locs.append((label, normed[s_idx][0], normed[e_idx][0], normed[s_idx][1]))
+            sig_parts.append((fidx, s_idx, e_idx + 1))
+
+        if any(sp in seen_ranges for sp in sig_parts):
             continue
-        seen_pairs.add(key)
-        groups.append((len(deduped), digest, deduped))
+        # Mark every sub-window inside these maximal spans as covered.
+        for fidx, s_idx, e_excl in sig_parts:
+            for w in range(s_idx, e_excl - min_lines + 1):
+                seen_ranges.add((fidx, w, w + min_lines))
+            seen_ranges.add((fidx, s_idx, e_excl))
+
+        merged_len = back + ext
+        full_hash = hashlib.sha1(
+            "\n".join(
+                file_normed[seed[0][0]][1][k][1]
+                for k in range(seed[0][1] - back, seed[0][1] + ext)
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        groups.append((merged_len, full_hash, merged_locs))
 
     if not groups:
         print(f"No duplicate blocks (>= {min_lines} non-blank lines) found across {len(files)} file(s).")
         return 0
 
-    groups.sort(key=lambda g: g[0], reverse=True)
+    groups.sort(key=lambda g: (len(g[2]) * g[0], g[0]), reverse=True)
     shown = groups[:top]
     print(f"Duplicate blocks ({len(shown)}/{len(groups)} groups, min={min_lines} lines, scanned {len(files)} files):")
-    for count, digest, locs in shown:
+    for span_len, digest, locs in shown:
         preview = locs[0][3][:72]
         loc_str = ", ".join(f"{l}:{s}-{e}" for l, s, e, _ in locs)
-        print(f"- [{count}x #{digest}] {loc_str}")
+        print(f"- [{len(locs)}x {span_len}L #{digest}] {loc_str}")
         print(f"  e.g. `{preview}`")
     return 0

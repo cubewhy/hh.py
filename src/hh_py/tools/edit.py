@@ -511,9 +511,20 @@ def parse_hash_ref(
             format_hash_lines(with_nl, lo, hi, max_lines=15),
             stream=sys.stderr,
         )
+        # Look for lines matching the expected hash in case the line shifted.
+        candidates = [
+            idx
+            for idx, ln in enumerate(lines, start=1)
+            if idx != lineno and line_hash(ln) == given
+        ]
+        candidates.sort(key=lambda idx: abs(idx - lineno))
+        shift_hint = ""
+        if candidates:
+            top = [f"{idx}#{given}" for idx in candidates[:3]]
+            shift_hint = f"; matching #{given} moved to: {', '.join(top)}"
         return (
             None,
-            f"hash mismatch at line {lineno}: expected #{given}, got #{actual} ({lines[lineno - 1]!r})",
+            f"hash mismatch at line {lineno}: expected #{given}, got {lineno}#{actual} ({lines[lineno - 1]!r}){shift_hint}",
         )
     return lineno, None
 

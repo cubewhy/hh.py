@@ -151,6 +151,104 @@ def display_rel(root: Path, rel: str) -> str:
         return rel
 
 
+def _record_change(
+    label: str,
+    status: str,
+    old_text: str | object | None,
+    new_text: str | object | None,
+    *,
+    tool_name: str,
+    risk: str,
+) -> None:
+    eff_risk = ("DELETE" if not risk else risk) if status == "deleted" else risk
+    HUMAN.record_change(
+        label,
+        status,
+        old_text,
+        new_text,
+        tool_name=tool_name,
+        risk=eff_risk,
+    )
+
+
+def _diff_git_entry(
+    before: WorkspaceSnapshot,
+    after: WorkspaceSnapshot,
+    rel: str,
+    b: object | None,
+    a: object | None,
+    abs_p: Path,
+    label: str,
+    *,
+    head_moved: bool,
+    tool_name: str,
+    risk: str,
+) -> None:
+    if b is not None and a is not None and b.content_sig == a.content_sig:
+        HUMAN.note_index_change(label, b.code, a.code)
+        return
+
+    if b is None and a is not None:
+        if a.code == "??" or "A" in a.code:
+            _record_change(label, "created", None, read_text_for_diff(abs_p), tool_name=tool_name, risk=risk)
+            return
+        base = git_show_head(after.root, rel) if before.head else NO_TEXT
+        if "D" in a.code or not a.exists:
+            _record_change(label, "deleted", base, None, tool_name=tool_name, risk=risk)
+        else:
+            _record_change(label, "modified", base, read_text_for_diff(abs_p), tool_name=tool_name, risk=risk)
+        return
+
+    if b is not None and a is None:
+        old = before.texts.get(rel, NO_TEXT)
+        if not abs_p.exists():
+            _record_change(label, "deleted", old, None, tool_name=tool_name, risk=risk)
+        elif not head_moved:
+            _record_change(label, "reverted", old, read_text_for_diff(abs_p), tool_name=tool_name, risk=risk)
+        return
+
+    assert b is not None and a is not None
+    if a.exists and not b.exists:
+        _record_change(label, "created", None, read_text_for_diff(abs_p), tool_name=tool_name, risk=risk)
+    elif b.exists and not a.exists:
+        _record_change(label, "deleted", before.texts.get(rel, NO_TEXT), None, tool_name=tool_name, risk=risk)
+    else:
+        _record_change(
+            label,
+            "modified",
+            before.texts.get(rel, NO_TEXT),
+            read_text_for_diff(abs_p),
+            tool_name=tool_name,
+            risk=risk,
+        )
+
+
+def _diff_fs_entry(
+    before: WorkspaceSnapshot,
+    rel: str,
+    b: object | None,
+    a: object | None,
+    abs_p: Path,
+    label: str,
+    *,
+    tool_name: str,
+    risk: str,
+) -> None:
+    if b is not None and a is not None and b.content_sig != a.content_sig:
+        _record_change(
+            label,
+            "modified",
+            before.texts.get(rel, NO_TEXT),
+            read_text_for_diff(abs_p),
+            tool_name=tool_name,
+            risk=risk,
+        )
+    elif b is None and a is not None and a.exists:
+        _record_change(label, "created", None, read_text_for_diff(abs_p), tool_name=tool_name, risk=risk)
+    elif b is not None and a is None:
+        _record_change(label, "deleted", before.texts.get(rel, NO_TEXT), None, tool_name=tool_name, risk=risk)
+
+
 def report_snapshot_diff(
     before: WorkspaceSnapshot | None,
     after: WorkspaceSnapshot | None,
@@ -174,124 +272,18 @@ def report_snapshot_diff(
 
         abs_p = after.root / rel
         label = display_rel(after.root, rel)
-
         if before.kind == "git":
-            if b is not None and a is not None and b.content_sig == a.content_sig:
-                HUMAN.note_index_change(label, b.code, a.code)
-                continue
-
-            if b is None and a is not None:
-                if a.code == "??" or "A" in a.code:
-                    HUMAN.record_change(
-                        label,
-                        "created",
-                        None,
-                        read_text_for_diff(abs_p),
-                        tool_name=tool_name,
-                        risk=risk,
-                    )
-                elif "D" in a.code or not a.exists:
-                    base = (
-                        git_show_head(after.root, rel) if before.head else NO_TEXT
-                    )
-                    HUMAN.record_change(
-                        label,
-                        "deleted",
-                        base,
-                        None,
-                        tool_name=tool_name,
-                        risk="DELETE" if not risk else risk,
-                    )
-                else:
-                    base = (
-                        git_show_head(after.root, rel) if before.head else NO_TEXT
-                    )
-                    HUMAN.record_change(
-                        label,
-                        "modified",
-                        base,
-                        read_text_for_diff(abs_p),
-                        tool_name=tool_name,
-                        risk=risk,
-                    )
-                continue
-
-            if b is not None and a is None:
-                if abs_p.exists():
-                    if not head_moved:
-                        HUMAN.record_change(
-                            label,
-                            "reverted",
-                            before.texts.get(rel, NO_TEXT),
-                            read_text_for_diff(abs_p),
-                            tool_name=tool_name,
-                            risk=risk,
-                        )
-                else:
-                    HUMAN.record_change(
-                        label,
-                        "deleted",
-                        before.texts.get(rel, NO_TEXT),
-                        None,
-                        tool_name=tool_name,
-                        risk="DELETE" if not risk else risk,
-                    )
-                continue
-
-            assert b is not None and a is not None
-            if a.exists and not b.exists:
-                HUMAN.record_change(
-                    label,
-                    "created",
-                    None,
-                    read_text_for_diff(abs_p),
-                    tool_name=tool_name,
-                    risk=risk,
-                )
-            elif b.exists and not a.exists:
-                HUMAN.record_change(
-                    label,
-                    "deleted",
-                    before.texts.get(rel, NO_TEXT),
-                    None,
-                    tool_name=tool_name,
-                    risk="DELETE" if not risk else risk,
-                )
-            else:
-                HUMAN.record_change(
-                    label,
-                    "modified",
-                    before.texts.get(rel, NO_TEXT),
-                    read_text_for_diff(abs_p),
-                    tool_name=tool_name,
-                    risk=risk,
-                )
+            _diff_git_entry(
+                before,
+                after,
+                rel,
+                b,
+                a,
+                abs_p,
+                label,
+                head_moved=head_moved,
+                tool_name=tool_name,
+                risk=risk,
+            )
         else:
-            # Non-git path snapshot
-            if b is not None and a is not None and b.content_sig != a.content_sig:
-                HUMAN.record_change(
-                    label,
-                    "modified",
-                    before.texts.get(rel, NO_TEXT),
-                    read_text_for_diff(abs_p),
-                    tool_name=tool_name,
-                    risk=risk,
-                )
-            elif b is None and a is not None and a.exists:
-                HUMAN.record_change(
-                    label,
-                    "created",
-                    None,
-                    read_text_for_diff(abs_p),
-                    tool_name=tool_name,
-                    risk=risk,
-                )
-            elif b is not None and a is None:
-                HUMAN.record_change(
-                    label,
-                    "deleted",
-                    before.texts.get(rel, NO_TEXT),
-                    None,
-                    tool_name=tool_name,
-                    risk="DELETE" if not risk else risk,
-                )
+            _diff_fs_entry(before, rel, b, a, abs_p, label, tool_name=tool_name, risk=risk)

@@ -310,6 +310,41 @@ def ts_line_span(node: TSNode, outer_start_1: int | None = None) -> tuple[int, i
     return start_1, max(start_1, end_1)
 
 
+_BODY_REQUIRED_CONTAINERS = (
+    "struct_specifier",
+    "class_specifier",
+    "union_specifier",
+    "enum_specifier",
+    "mod_item",
+)
+_JS_FUNC_VALS = ("arrow_function", "function_expression", "function")
+
+
+def _emit_symbol(
+    node: TSNode,
+    kind: str,
+    raw_lines: list[bytes],
+    src_lines: list[str],
+    out: list[Symbol],
+    *,
+    depth: int,
+    parent_qual: str,
+    outer_start_1: int | None,
+    name_override: str | None = None,
+) -> str | None:
+    if name_override is not None:
+        nm, qnm = name_override, name_override
+    else:
+        nm, qnm = extract_symbol_name(node, raw_lines)
+    if not nm:
+        return None
+    s1, e1 = ts_line_span(node, outer_start_1)
+    qual = f"{parent_qual}.{qnm}" if (parent_qual and qnm) else (qnm or nm)
+    sig = src_lines[node.sr].strip()[:100] if node.sr < len(src_lines) else ""
+    out.append(Symbol(kind, nm, qual, s1, e1, depth, sig))
+    return qual
+
+
 def collect_symbols(
     nodes: list[TSNode],
     raw_lines: list[bytes],
@@ -324,163 +359,103 @@ def collect_symbols(
     if depth > max_depth:
         return
 
+    def recurse(
+        children: list[TSNode],
+        *,
+        next_depth: int = depth,
+        next_parent: str = parent_qual,
+        next_outer: int | None = None,
+    ) -> None:
+        collect_symbols(
+            children,
+            raw_lines,
+            src_lines,
+            out,
+            depth=next_depth,
+            max_depth=max_depth,
+            parent_qual=next_parent,
+            outer_start_1=next_outer,
+        )
+
     for node in nodes:
         if node.kind in WRAPPER_KINDS:
             wrap_start = outer_start_1 if outer_start_1 is not None else node.sr + 1
-            collect_symbols(
-                node.children,
-                raw_lines,
-                src_lines,
-                out,
-                depth=depth,
-                max_depth=max_depth,
-                parent_qual=parent_qual,
-                outer_start_1=wrap_start,
-            )
+            recurse(node.children, next_outer=wrap_start)
             continue
 
         if node.kind in ("lexical_declaration", "variable_declaration"):
             decl_start = outer_start_1 if outer_start_1 is not None else node.sr + 1
             for c in node.children:
-                if c.kind == "variable_declarator":
-                    val = find_child_field(c, "value")
-                    if val is not None and val.kind in (
-                        "arrow_function",
-                        "function_expression",
-                        "function",
-                    ):
-                        nm_node = find_child_field(c, "name")
-                        if nm_node is not None:
-                            nm = slice_node_text(raw_lines, nm_node).splitlines()[0]
-                            s1, e1 = ts_line_span(node, decl_start)
-                            qual = f"{parent_qual}.{nm}" if parent_qual else nm
-                            sig = (
-                                src_lines[node.sr].strip()[:100]
-                                if node.sr < len(src_lines)
-                                else ""
-                            )
-                            out.append(Symbol("fn", nm, qual, s1, e1, depth, sig))
-                            collect_symbols(
-                                val.children,
-                                raw_lines,
-                                src_lines,
-                                out,
-                                depth=depth + 1,
-                                max_depth=max_depth,
-                                parent_qual=qual,
-                            )
+                if c.kind != "variable_declarator":
+                    continue
+                val = find_child_field(c, "value")
+                nm_node = find_child_field(c, "name")
+                if val is not None and val.kind in _JS_FUNC_VALS and nm_node is not None:
+                    nm = slice_node_text(raw_lines, nm_node).splitlines()[0]
+                    qual = _emit_symbol(
+                        node,
+                        "fn",
+                        raw_lines,
+                        src_lines,
+                        out,
+                        depth=depth,
+                        parent_qual=parent_qual,
+                        outer_start_1=decl_start,
+                        name_override=nm,
+                    )
+                    if qual is not None:
+                        recurse(val.children, next_depth=depth + 1, next_parent=qual)
             continue
 
         if node.kind == "binding":
             expr = find_child_field(node, "expression")
             if expr is not None and expr.kind == "function_expression":
-                nm, qnm = extract_symbol_name(node, raw_lines)
-                if nm:
-                    s1, e1 = ts_line_span(node, outer_start_1)
-                    qual = (
-                        f"{parent_qual}.{qnm}"
-                        if (parent_qual and qnm)
-                        else (qnm or nm)
-                    )
-                    sig = (
-                        src_lines[node.sr].strip()[:100]
-                        if node.sr < len(src_lines)
-                        else ""
-                    )
-                    out.append(Symbol("fn", nm, qual, s1, e1, depth, sig))
-                    continue
-
-        if node.kind in CONTAINER_KINDS:
-            if node.kind in (
-                "struct_specifier",
-                "class_specifier",
-                "union_specifier",
-                "enum_specifier",
-                "mod_item",
-            ) and not has_body_child(node):
-                continue
-            nm, qnm = extract_symbol_name(node, raw_lines)
-            if nm:
-                s1, e1 = ts_line_span(node, outer_start_1)
-                qual = (
-                    f"{parent_qual}.{qnm}"
-                    if (parent_qual and qnm)
-                    else (qnm or nm)
-                )
-                sig = (
-                    src_lines[node.sr].strip()[:100]
-                    if node.sr < len(src_lines)
-                    else ""
-                )
-                out.append(
-                    Symbol(
-                        SHORT_KIND.get(node.kind, node.kind),
-                        nm,
-                        qual,
-                        s1,
-                        e1,
-                        depth,
-                        sig,
-                    )
-                )
-                collect_symbols(
-                    node.children,
+                if _emit_symbol(
+                    node,
+                    "fn",
                     raw_lines,
                     src_lines,
                     out,
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                    parent_qual=qual,
-                )
+                    depth=depth,
+                    parent_qual=parent_qual,
+                    outer_start_1=outer_start_1,
+                ):
+                    continue
+
+        if node.kind in CONTAINER_KINDS:
+            if node.kind in _BODY_REQUIRED_CONTAINERS and not has_body_child(node):
+                continue
+            qual = _emit_symbol(
+                node,
+                SHORT_KIND.get(node.kind, node.kind),
+                raw_lines,
+                src_lines,
+                out,
+                depth=depth,
+                parent_qual=parent_qual,
+                outer_start_1=outer_start_1,
+            )
+            if qual is not None:
+                recurse(node.children, next_depth=depth + 1, next_parent=qual)
                 continue
 
         if node.kind in CALLABLE_KINDS or node.kind in ITEM_KINDS:
-            nm, qnm = extract_symbol_name(node, raw_lines)
-            if nm:
-                s1, e1 = ts_line_span(node, outer_start_1)
-                qual = (
-                    f"{parent_qual}.{qnm}"
-                    if (parent_qual and qnm)
-                    else (qnm or nm)
-                )
-                sig = (
-                    src_lines[node.sr].strip()[:100]
-                    if node.sr < len(src_lines)
-                    else ""
-                )
-                out.append(
-                    Symbol(
-                        SHORT_KIND.get(node.kind, node.kind),
-                        nm,
-                        qual,
-                        s1,
-                        e1,
-                        depth,
-                        sig,
-                    )
-                )
+            qual = _emit_symbol(
+                node,
+                SHORT_KIND.get(node.kind, node.kind),
+                raw_lines,
+                src_lines,
+                out,
+                depth=depth,
+                parent_qual=parent_qual,
+                outer_start_1=outer_start_1,
+            )
+            if qual is not None:
                 if node.kind in CALLABLE_KINDS and depth + 1 <= max_depth:
-                    collect_symbols(
-                        node.children,
-                        raw_lines,
-                        src_lines,
-                        out,
-                        depth=depth + 1,
-                        max_depth=max_depth,
-                        parent_qual=qual,
-                    )
+                    recurse(node.children, next_depth=depth + 1, next_parent=qual)
                 continue
 
-        collect_symbols(
-            node.children,
-            raw_lines,
-            src_lines,
-            out,
-            depth=depth,
-            max_depth=max_depth,
-            parent_qual=parent_qual,
-            outer_start_1=outer_start_1,
-        )
+        recurse(node.children, next_outer=outer_start_1)
 
 
 def parse_file_symbols(

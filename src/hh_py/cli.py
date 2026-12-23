@@ -1,0 +1,322 @@
+"""CLI entry point, AGENTS.md loader, help contract, and stdin stream runner."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+from . import tools as _tools  # noqa: F401
+from .clip import run_clip
+from .config import AGENTS_MAX_BYTES, FIRST_TOKEN_RE, HEREDOC_RE, REGISTRY
+from .log import HUMAN
+from .runtime import consume_first_token, fail, split_cli_args, unquote_token
+
+
+def find_agents_files(start: Path) -> list[Path]:
+    start = start.resolve()
+    chain: list[Path] = []
+    cur = start
+    while True:
+        chain.append(cur)
+        if (cur / ".git").exists():
+            break
+        if cur.parent == cur:
+            chain = [start]
+            break
+        cur = cur.parent
+    found: list[Path] = []
+    for directory in reversed(chain):
+        candidate = directory / "AGENTS.md"
+        if candidate.is_file():
+            found.append(candidate)
+    return found
+
+
+def print_help() -> None:
+    cwd = Path.cwd().resolve()
+    lines = [
+        "# Human-Harness (`hh`) Protocol",
+        "",
+        f"Working directory (`cwd`): `{cwd}`",
+        "You have no direct shell access. I will pipe your command block into `hh` (stdin batch mode or `hh clip`) and paste back the output.",
+        "Keep responses terse. If you need to ask me a question or confirm a decision, write it in plain Markdown **below** the command code block.",
+        "",
+        "## Available Commands",
+    ]
+    for usage, desc, _ in REGISTRY.values():
+        lines.append(f"- `{usage}` — {desc}")
+
+    lines.extend(
+        [
+            "",
+            "## Searching, Listing & Git",
+            "- There are NO built-in `grep`, `tree`, or `git` commands. Use `sh` directly:",
+            '  - `sh rg -n "pattern" src` (use `rg` for search, `fd` / `find` / `ls` for files)',
+            "  - `sh git status -s && git diff -U2` (all git operations go through `sh`)",
+            "- Prefer `outline <file>` then `sym <file> <name>` (or `slice`) instead of dumping whole large files.",
+            "",
+            "## Shell / Python Runtime & Log Spilling",
+            "- Subprocesses run with `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, ANSI stripped, and a default 60s timeout (override with `-t <sec>`, `0` disables).",
+            "- When you expect long output (builds, test suites, verbose diffs), pass `--log` (auto temp path), `--log=<path>`, or `-o <path>` (optional `--head N`, `--tail N`, default 30/80). Full output is saved to disk while stdout shows head, error highlights from the middle, and tail.",
+            "  - Example: `sh -t 180 --log ./gradlew assembleDebug`",
+            "",
+            "## Step Comments & Change Tracking",
+            "- Prefix each logical step with a standalone `# comment` line (e.g. `# 1. Update null check`).",
+            "- `hh` prints `#` step comments, real unified diffs, risk flags, and `sh`/`python` file side-effects **directly to the user's terminal (`/dev/tty`)** — they are NOT copied back to you.",
+            "- Do NOT waste tokens summarizing your own edits; let `#` comments state *why*, and `hh` shows the user *what* actually changed.",
+            "",
+            "## Input Rules",
+            "- Output commands in **one plain code block**, one command per line, without any `hh` / `hh.py` prefix.",
+            "- Blank lines are ignored; standalone `#` lines outside heredocs are printed as step labels for the user.",
+            "- Pick any custom heredoc delimiter (e.g. `<<'__EOF__'`) if file content contains `EOF`.",
+            "- Edit commands automatically echo nearby updated `line#hash|` context on success, and fuzzy/conflict `line#hash|` hints on failure.",
+            "- Direct CLI mode is disabled; `hh` only reads commands from stdin (`hh | wl-copy`, `hh --help`, or `hh clip` to run from clipboard).",
+            "",
+            "## Choosing an Edit Tool",
+            "- `hashline`: Preferred after `files`/`slice`/`outline`/`sym` — edits by exact `line#hash` anchors with minimal context.",
+            "- `patch`: Multi-block exact `SEARCH/REPLACE` (empty `SEARCH` creates a new file).",
+            "- `sloppy`: Same `SEARCH/REPLACE` format, tolerant of trailing whitespace, indentation drift, and minor typos.",
+            "- `apply_patch`: Unified `*** Begin Patch` / `*** End Patch` (`Add`/`Update`/`Delete`/`Move to`).",
+            "- `replace`: Quick single-line literal or `--regex` replacement (add `--all` for multiple matches).",
+            "- `write`: Create or completely overwrite a file (auto-creates parent directories).",
+            "- `ast-grep edit`: Structural AST rewrite across files (add `-n`/`--dry-run` to preview first).",
+            "",
+            "## Edit Format Examples",
+            "```text",
+            "# 1. Update foo and insert guard",
+            "hashline path/to/file.kt <<'EOF'",
+            "REPLACE 12#a3f..14#b91",
+            "new line 1",
+            "new line 2",
+            "END",
+            "AFTER 20#c0d",
+            "inserted line",
+            "END",
+            "BEFORE 1#f42",
+            "// header",
+            "END",
+            "DELETE 30#7e1..32#90a",
+            "EOF",
+            "",
+            "# 2. Exact SEARCH/REPLACE patch",
+            "patch <<'EOF'",
+            "FILE: path/to/file.ext",
+            "<<<<<<< SEARCH",
+            "exact existing lines (leave empty to create a new file)",
+            "=======",
+            "replacement lines",
+            ">>>>>>> REPLACE",
+            "EOF",
+            "",
+            "# 3. Unified patch",
+            "apply_patch <<'EOF'",
+            "*** Begin Patch",
+            "*** Update File: path/to/file.ext",
+            "@@ context hint",
+            " unchanged line",
+            "-removed line",
+            "+added line",
+            "*** End Patch",
+            "EOF",
+            "",
+            "# 4. Preview structural rewrite",
+            "ast-grep edit -l kotlin -n src <<'EOF'",
+            "<<<<<<< PATTERN",
+            "foo($A, $B)",
+            "=======",
+            "bar($B, $A)",
+            ">>>>>>> REWRITE",
+            "EOF",
+            "```",
+        ]
+    )
+
+    agents_files = find_agents_files(cwd)
+    for af in agents_files:
+        raw = af.read_bytes()
+        truncated = len(raw) > AGENTS_MAX_BYTES
+        content = raw[:AGENTS_MAX_BYTES].decode("utf-8", errors="replace").rstrip()
+        try:
+            label = str(af.relative_to(cwd))
+        except ValueError:
+            label = str(af)
+        lines.extend(["", f"## Project Instructions (`{label}`)", content])
+        if truncated:
+            lines.append(
+                f"\n... (`{label}` truncated at {AGENTS_MAX_BYTES} bytes; use `slice` to read more)"
+            )
+
+    print("\n".join(lines))
+
+
+def consume_heredoc(
+    it: Iterator[str], delim: str, strip_tabs: bool, line_num: int
+) -> tuple[str | None, int]:
+    buf: list[str] = []
+    while (next_line := next(it, None)) is not None:
+        line_num += 1
+        cmp_line = (next_line.lstrip("\t") if strip_tabs else next_line).rstrip("\r\n")
+        if cmp_line == delim:
+            return "".join(buf), line_num
+        buf.append(next_line)
+    fail(f"ERROR [line {line_num}]: unterminated heredoc '{delim}'.")
+    return None, line_num
+
+
+RAW_LINE_CMDS = {"sh", "python"}
+
+
+HEREDOC_CMDS = {
+    "write",
+    "sh",
+    "python",
+    "ast-grep",
+    "patch",
+    "sloppy",
+    "hashline",
+    "apply_patch",
+}
+
+
+CONSUME_REST_CMDS = {"patch", "sloppy", "apply_patch"}
+
+
+def run_stream(stream: TextIO) -> int:
+    HUMAN.open_tty()
+    try:
+        it = iter(stream)
+        line_num = 0
+        exit_code = 0
+
+        while (raw_line := next(it, None)) is not None:
+            line_num += 1
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+
+            if stripped.startswith("#"):
+                if not stripped.startswith("#!"):
+                    comment = re.sub(r"^#+\s*", "", stripped)
+                    if comment:
+                        HUMAN.step(comment)
+                continue
+
+            stripped = re.sub(r"^(?:\./)?hh(?:\.py)?\s+", "", stripped)
+            heredoc_match = HEREDOC_RE.search(stripped)
+            strip_tabs = False
+            delim: str | None = None
+            cmd_part = stripped
+            if heredoc_match:
+                strip_tabs = bool(heredoc_match.group(1))
+                delim = (
+                    heredoc_match.group(2)
+                    or heredoc_match.group(3)
+                    or heredoc_match.group(4)
+                )
+                cmd_part = stripped[: heredoc_match.start()].strip()
+
+            m = FIRST_TOKEN_RE.match(cmd_part)
+            if not m:
+                continue
+            cmd, raw_rest = m.group(1), m.group(2) or ""
+
+            if cmd in ("-h", "--help", "help"):
+                print_help()
+                continue
+
+            if cmd not in REGISTRY:
+                fail(
+                    f"ERROR [line {line_num}]: unknown command '{cmd}'. Run `hh --help`."
+                )
+                if delim is not None:
+                    _, line_num = consume_heredoc(it, delim, strip_tabs, line_num)
+                exit_code = 1
+                continue
+
+            payload = ""
+            if delim is not None:
+                if cmd not in HEREDOC_CMDS:
+                    fail(
+                        f"ERROR [line {line_num}]: heredoc is not supported for '{cmd}'."
+                    )
+                    _, line_num = consume_heredoc(it, delim, strip_tabs, line_num)
+                    exit_code = 1
+                    continue
+                heredoc_body, line_num = consume_heredoc(
+                    it, delim, strip_tabs, line_num
+                )
+                if heredoc_body is None:
+                    return 1
+                payload = heredoc_body
+            elif cmd in CONSUME_REST_CMDS:
+                payload = "".join(it)
+                _, _, fn = REGISTRY[cmd]
+                if fn([], payload) != 0:
+                    exit_code = 1
+                break
+            elif cmd in ("write", "hashline"):
+                fail(
+                    f"ERROR [line {line_num}]: '{cmd}' requires a heredoc (e.g. `{cmd} <path> <<'EOF'`)."
+                )
+                exit_code = 1
+                continue
+
+            if cmd in RAW_LINE_CMDS:
+                args = [raw_rest] if raw_rest else []
+            else:
+                parsed = split_cli_args(raw_rest, f"line {line_num}")
+                if parsed is None:
+                    exit_code = 1
+                    continue
+                args = parsed
+
+            _, _, fn = REGISTRY[cmd]
+            if fn(args, payload) != 0:
+                exit_code = 1
+
+        HUMAN.print_summary()
+        return exit_code
+    finally:
+        HUMAN.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    if args and args[0] == "clip":
+        import io
+        from contextlib import redirect_stdout
+
+        def _get_help() -> str:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                print_help()
+            return buf.getvalue()
+
+        raise SystemExit(run_clip(args[1:], _get_help))
+
+    if len(args) == 1 and args[0] in ("-h", "--help"):
+        print_help()
+        return
+
+    if args:
+        print(
+            "ERROR: Direct CLI mode is disabled. Pipe commands via stdin or run `hh --help` / `hh clip`.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    if sys.stdin.isatty():
+        print_help()
+        return
+
+    HUMAN.open_tty()
+    try:
+        rc = run_stream(sys.stdin)
+    finally:
+        HUMAN.print_summary()
+        HUMAN.close()
+    raise SystemExit(rc)

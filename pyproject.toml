@@ -1,0 +1,18 @@
+[project]
+name = "hh-py"
+version = "0.1.0"
+description = "Human-Harness: stdin-batch tool runner for AI-assisted coding"
+readme = "README.md"
+authors = [
+    { name = "cubewhy", email = "qby140326@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = ["clipboard>=0.0.4"]
+
+[project.scripts]
+hh = "hh_py.cli:main"
+hh-py = "hh_py.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"

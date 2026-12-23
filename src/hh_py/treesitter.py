@@ -318,6 +318,42 @@ _BODY_REQUIRED_CONTAINERS = (
     "mod_item",
 )
 _JS_FUNC_VALS = ("arrow_function", "function_expression", "function")
+_ATTR_SIBLING_KINDS = {
+    "attribute_item",
+    "inner_attribute_item",
+    "attribute_declaration",
+    "decorator",
+    "annotation",
+    "modifiers",
+    "line_comment",
+    "block_comment",
+    "comment",
+}
+
+
+def _expand_start_with_siblings(
+    siblings: list[TSNode],
+    idx: int,
+    node: TSNode,
+    outer_start_1: int | None,
+) -> int | None:
+    """Expand a symbol's start line upward to include attached attributes/decorators/comments."""
+    if outer_start_1 is not None:
+        return outer_start_1
+    start_0 = node.sr
+    j = idx - 1
+    while j >= 0:
+        prev = siblings[j]
+        if prev.kind not in _ATTR_SIBLING_KINDS:
+            break
+        # Only attach immediately adjacent comments/attributes (no blank line gap).
+        if prev.er + 1 < start_0:
+            break
+        start_0 = prev.sr
+        j -= 1
+    if start_0 < node.sr:
+        return start_0 + 1
+    return None
 
 
 def _emit_symbol(

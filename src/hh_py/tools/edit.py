@@ -2,34 +2,27 @@
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-from difflib import SequenceMatcher
 import sys
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 from ..config import HASH_RANGE_RE, HASH_REF_RE, NO_TEXT, tool
 from ..log import HUMAN, read_text_for_diff
 from ..runtime import (
-    consume_first_token,
     fail,
     print_block,
-    split_cli_args,
-    unquote_token,
 )
 from ..text_utils import (
     create_new_file,
     echo_edit_context,
     echo_fuzzy_hint,
     echo_line_list,
-    find_best_hint,
     find_occurrence_lines,
     format_hash_lines,
     line_hash,
     parse_patch_blocks,
-    read_lines,
     read_text_with_eol,
     reindent_replace,
     write_text_with_eol,
@@ -83,7 +76,9 @@ def cmd_patch(_args: list[str], payload: str) -> int:
     # Stage all changes in memory so a failing block leaves disk untouched.
     staged: dict[str, tuple[str, str, str]] = {}  # path_str -> (orig, new, eol)
     created: dict[str, str] = {}  # path_str -> content
-    pending: list[tuple[int, str, str, tuple[int, int] | None]] = []  # (idx, kind, path_str, range)
+    pending: list[
+        tuple[int, str, str, tuple[int, int] | None]
+    ] = []  # (idx, kind, path_str, range)
     failed = 0
 
     for idx, (path_str, search, replace) in enumerate(blocks, 1):
@@ -96,7 +91,9 @@ def cmd_patch(_args: list[str], payload: str) -> int:
             cur = created[path_str]
             count = cur.count(search)
             if count != 1:
-                fail(f"FAIL [block {idx}]: SEARCH text matched {count} times in staged '{path_str}'.")
+                fail(
+                    f"FAIL [block {idx}]: SEARCH text matched {count} times in staged '{path_str}'."
+                )
                 failed += 1
                 continue
             pos = cur.index(search)
@@ -181,7 +178,11 @@ def cmd_patch(_args: list[str], payload: str) -> int:
         p = Path(path_str)
         write_text_with_eol(p, new_content, eol)
         HUMAN.record_change(path_str, "modified", orig, new_content, tool_name="patch")
-        ranges = [rng for _, kind, ps, rng in pending if kind == "modify" and ps == path_str and rng is not None]
+        ranges = [
+            rng
+            for _, kind, ps, rng in pending
+            if kind == "modify" and ps == path_str and rng is not None
+        ]
         if ranges:
             echo_edit_context(p, ranges)
     return 0
@@ -539,9 +540,7 @@ def cmd_hashline(args: list[str], payload: str) -> int:
         return fail("Usage: hashline <path> <<'EOF' ... EOF")
     p = Path(args[0])
     if not p.is_file():
-        return fail(
-            f"ERROR: '{p}' is not a readable file (use `write` for new files)."
-        )
+        return fail(f"ERROR: '{p}' is not a readable file (use `write` for new files).")
 
     content, eol = read_text_with_eol(p)
     had_nl = content.endswith("\n")
@@ -564,9 +563,7 @@ def cmd_hashline(args: list[str], payload: str) -> int:
         op, spec = parts[0].upper(), parts[1].strip()
         m = HASH_RANGE_RE.fullmatch(spec)
         if not m:
-            return fail(
-                f"ERROR: invalid line#hash spec '{spec}' in '{header}'."
-            )
+            return fail(f"ERROR: invalid line#hash spec '{spec}' in '{header}'.")
         start_ln, err = parse_hash_ref(p, m.group(1), lines)
         if err or start_ln is None:
             return fail(f"ERROR [{op} {spec}]: {err}")
@@ -640,9 +637,7 @@ def cmd_hashline(args: list[str], payload: str) -> int:
         new_content += "\n"
     write_text_with_eol(p, new_content, eol)
     print(f"OK: applied {len(edits)} hashline edit(s) to {p}")
-    HUMAN.record_change(
-        str(p), "modified", content, new_content, tool_name="hashline"
-    )
+    HUMAN.record_change(str(p), "modified", content, new_content, tool_name="hashline")
     echo_edit_context(p, new_ranges)
     return 0
 
@@ -732,9 +727,7 @@ def cmd_apply_patch(_args: list[str], payload: str) -> int:
             while i < len(body) and not body[i].startswith("*** "):
                 ln = body[i]
                 if not ln.startswith("+"):
-                    return fail(
-                        f"ERROR [Add {p}]: expected '+' prefix, got {ln!r}."
-                    )
+                    return fail(f"ERROR [Add {p}]: expected '+' prefix, got {ln!r}.")
                 new_lines.append(ln[1:])
                 i += 1
             text = ("\n".join(new_lines) + "\n") if new_lines else ""
@@ -801,9 +794,7 @@ def cmd_apply_patch(_args: list[str], payload: str) -> int:
                     elif ln[0] == "+":
                         new_chunk.append(ln[1:])
                     else:
-                        return fail(
-                            f"ERROR [Update {src}]: invalid hunk line {ln!r}."
-                        )
+                        return fail(f"ERROR [Update {src}]: invalid hunk line {ln!r}.")
                 hunks.append((anchor, old_chunk, new_chunk, at_eof))
 
             if not hunks:

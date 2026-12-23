@@ -7,11 +7,11 @@ import sys
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from ..config import DEFAULT_TIMEOUT, Symbol, tool
+from ..config import DEFAULT_TIMEOUT, tool
 from ..log import HUMAN
-from ..runtime import fail, parse_timeout_value, print_block, split_cli_args
+from ..runtime import fail, parse_timeout_value, print_block
 from ..text_utils import line_hash, read_lines
-from ..treesitter import SHORT_KIND, parse_file_symbols, symbol_matches
+from ..treesitter import parse_file_symbols, symbol_matches
 
 
 @tool(
@@ -205,9 +205,7 @@ def cmd_sym(args: list[str], _payload: str) -> int:
             rc = fail(f"ERROR: symbol '{q}' not found in '{p}'.")
             ql = q.lower()
             near = [
-                s
-                for s in symbols
-                if ql in s.name.lower() or ql in s.qual_name.lower()
+                s for s in symbols if ql in s.name.lower() or ql in s.qual_name.lower()
             ]
             if not near:
                 scored = sorted(

@@ -72,7 +72,7 @@ def print_help() -> None:
             "## Input Rules",
             "- Output commands in **one plain code block**, one command per line, without any `hh` / `hh.py` prefix.",
             "- Blank lines are ignored; standalone `#` lines outside heredocs are printed as step labels for the user.",
-            "- Pick any custom heredoc delimiter (e.g. `<<'__EOF__'`) if file content contains `EOF`.",
+            "- Use distinct heredoc delimiters (e.g. `python <<'PYEOF'`, `patch <<'PATCH'`, `write f <<'FILE_EOF'`) so nested `EOF` never closes early.",
             "- Edit commands automatically echo nearby updated `line#hash|` context on success, and fuzzy/conflict `line#hash|` hints on failure.",
             "- Direct CLI mode is disabled; `hh` only reads commands from stdin (`hh | wl-copy`, `hh --help`, or `hh clip` to run from clipboard).",
             "",
@@ -81,7 +81,7 @@ def print_help() -> None:
             "- `patch`: Multi-block exact `SEARCH/REPLACE` (empty `SEARCH` creates a new file).",
             "- `sloppy`: Same `SEARCH/REPLACE` format, tolerant of trailing whitespace, indentation drift, and minor typos.",
             "- `apply_patch`: Unified `*** Begin Patch` / `*** End Patch` (`Add`/`Update`/`Delete`/`Move to`).",
-            "- `replace`: Quick single-line literal or `--regex` replacement (add `--all` for multiple matches).",
+            "- `replace`: Quick **single-line only** literal or `--regex` replacement (use `patch`/`hashline` for multiline).",
             "- `write`: Create or completely overwrite a file (auto-creates parent directories).",
             "- `ast-grep edit`: Structural AST rewrite across files (add `-n`/`--dry-run` to preview first).",
             "",
@@ -191,6 +191,7 @@ def run_stream(stream: TextIO) -> int:
         it = iter(stream)
         line_num = 0
         exit_code = 0
+        consecutive_unknown = 0
 
         while (raw_line := next(it, None)) is not None:
             line_num += 1
@@ -229,13 +230,20 @@ def run_stream(stream: TextIO) -> int:
                 continue
 
             if cmd not in REGISTRY:
+                consecutive_unknown += 1
                 fail(
                     f"ERROR [line {line_num}]: unknown command '{cmd}'. Run `hh --help`."
                 )
                 if delim is not None:
                     _, line_num = consume_heredoc(it, delim, strip_tabs, line_num)
                 exit_code = 1
+                if consecutive_unknown >= 3:
+                    fail(
+                        "ABORTED: 3 consecutive unknown commands — likely an early-closed heredoc or unquoted multiline paste."
+                    )
+                    break
                 continue
+            consecutive_unknown = 0
 
             payload = ""
             if delim is not None:

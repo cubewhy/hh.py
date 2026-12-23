@@ -296,7 +296,8 @@ def split_cli_args(raw: str, label: str) -> list[str] | None:
     try:
         return shlex.split(raw)
     except ValueError as err:
-        print(f"ERROR [{label}]: {err}", file=sys.stderr)
+        hint = " (for multiline text, use `patch`/`sloppy`/`hashline` heredoc instead of inline quotes)"
+        print(f"ERROR [{label}]: {err}{hint}", file=sys.stderr)
         HUMAN.error(f"[{label}] {err}")
         return None
 

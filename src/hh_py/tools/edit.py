@@ -80,35 +80,70 @@ def cmd_patch(_args: list[str], payload: str) -> int:
     if not blocks:
         return fail("ERROR: no valid SEARCH/REPLACE blocks found.")
 
+    # Stage all changes in memory so a failing block leaves disk untouched.
+    staged: dict[str, tuple[str, str, str]] = {}  # path_str -> (orig, new, eol)
+    created: dict[str, str] = {}  # path_str -> content
+    pending: list[tuple[int, str, str, tuple[int, int] | None]] = []  # (idx, kind, path_str, range)
+    failed = 0
+
     for idx, (path_str, search, replace) in enumerate(blocks, 1):
         p = Path(path_str)
+        if path_str in created:
+            if search == "":
+                fail(f"FAIL [block {idx}]: '{path_str}' already staged for creation.")
+                failed += 1
+                continue
+            cur = created[path_str]
+            count = cur.count(search)
+            if count != 1:
+                fail(f"FAIL [block {idx}]: SEARCH text matched {count} times in staged '{path_str}'.")
+                failed += 1
+                continue
+            pos = cur.index(search)
+            start_1 = cur[:pos].count("\n") + 1
+            end_1 = start_1 + replace.count("\n")
+            created[path_str] = cur.replace(search, replace, 1)
+            pending.append((idx, "create", path_str, (start_1, end_1)))
+            continue
+
         if not p.exists():
             if not search.strip():
-                create_new_file(path_str, replace, idx, tool_name="patch")
+                created[path_str] = replace
+                pending.append((idx, "create", path_str, None))
                 continue
-            return fail(
-                f"ERROR [block {idx}]: '{path_str}' does not exist "
+            fail(
+                f"FAIL [block {idx}]: '{path_str}' does not exist "
                 "(use an empty SEARCH block to create a new file)."
             )
+            failed += 1
+            continue
         if not p.is_file():
-            return fail(
-                f"ERROR [block {idx}]: '{path_str}' is not a regular file."
-            )
+            fail(f"FAIL [block {idx}]: '{path_str}' is not a regular file.")
+            failed += 1
+            continue
         if search == "":
-            return fail(
-                f"ERROR [block {idx}]: '{path_str}' already exists. "
+            fail(
+                f"FAIL [block {idx}]: '{path_str}' already exists. "
                 "Refusing to overwrite with an empty SEARCH block."
             )
+            failed += 1
+            continue
 
-        content, eol = read_text_with_eol(p)
+        if path_str in staged:
+            orig, content, eol = staged[path_str]
+        else:
+            orig, eol = read_text_with_eol(p)
+            content = orig
+
         count = content.count(search)
         if count == 0:
-            rc = fail(f"ERROR [block {idx}]: SEARCH text not found in '{path_str}'.")
+            fail(f"FAIL [block {idx}]: SEARCH text not found in '{path_str}'.")
             echo_fuzzy_hint(p, content.splitlines(), search.splitlines())
-            return rc
+            failed += 1
+            continue
         if count > 1:
-            rc = fail(
-                f"ERROR [block {idx}]: SEARCH text matched {count} times in '{path_str}'. Add more context."
+            fail(
+                f"FAIL [block {idx}]: SEARCH text matched {count} times in '{path_str}'. Add more context."
             )
             echo_line_list(
                 p,
@@ -116,16 +151,39 @@ def cmd_patch(_args: list[str], payload: str) -> int:
                 find_occurrence_lines(content, search),
                 label=f"{count} matches",
             )
-            return rc
+            failed += 1
+            continue
 
         pos = content.index(search)
         start_1 = content[:pos].count("\n") + 1
         end_1 = start_1 + replace.count("\n")
         new_content = content.replace(search, replace, 1)
+        staged[path_str] = (orig, new_content, eol)
+        pending.append((idx, "modify", path_str, (start_1, end_1)))
+
+    if failed:
+        return fail(
+            f"ABORTED: {failed}/{len(blocks)} patch block(s) failed; no files were modified."
+        )
+
+    written_creates: set[str] = set()
+    for idx, kind, path_str, rng in pending:
+        if kind == "create":
+            if path_str not in written_creates:
+                create_new_file(path_str, created[path_str], idx, tool_name="patch")
+                written_creates.add(path_str)
+            else:
+                print(f"OK [block {idx}]: patched staged new file {path_str}")
+        else:
+            print(f"OK [block {idx}]: patched {path_str}")
+
+    for path_str, (orig, new_content, eol) in staged.items():
+        p = Path(path_str)
         write_text_with_eol(p, new_content, eol)
-        print(f"OK [block {idx}]: patched {path_str}")
-        HUMAN.record_change(path_str, "modified", content, new_content, tool_name="patch")
-        echo_edit_context(p, [(start_1, end_1)])
+        HUMAN.record_change(path_str, "modified", orig, new_content, tool_name="patch")
+        ranges = [rng for _, kind, ps, rng in pending if kind == "modify" and ps == path_str and rng is not None]
+        if ranges:
+            echo_edit_context(p, ranges)
     return 0
 
 

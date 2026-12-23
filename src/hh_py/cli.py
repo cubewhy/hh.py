@@ -13,6 +13,7 @@ from .clip import run_clip
 from .config import AGENTS_MAX_BYTES, FIRST_TOKEN_RE, HEREDOC_RE, REGISTRY
 from .log import HUMAN
 from .runtime import consume_first_token, fail, split_cli_args, unquote_token
+from .tx import TX
 
 
 def find_agents_files(start: Path) -> list[Path]:
@@ -277,6 +278,10 @@ def run_stream(stream: TextIO) -> int:
             if fn(args, payload) != 0:
                 exit_code = 1
 
+        if TX.active:
+            print(
+                f"WARNING: uncommitted transaction auto-rolled back at EOF -> {TX.rollback()}"
+            )
         HUMAN.print_summary()
         return exit_code
     finally:

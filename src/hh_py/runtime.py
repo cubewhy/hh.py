@@ -3,22 +3,17 @@
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import signal
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 from .config import (
     ANSI_ESCAPE_RE,
-    DEFAULT_HEAD_LINES,
-    DEFAULT_TAIL_LINES,
     DEFAULT_TIMEOUT,
     ERROR_LINE_RE,
-    FIRST_TOKEN_RE,
     RunOptions,
 )
 from .log import HUMAN

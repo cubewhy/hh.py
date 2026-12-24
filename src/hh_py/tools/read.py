@@ -362,3 +362,84 @@ def cmd_tree(args: list[str], _payload: str) -> int:
         HUMAN.read_op(f"tree {target} ({summary})")
         print_block(f"{target} ({summary})", "\n".join(out))
     return rc
+
+
+def _collect_pack_files(target: Path, show_all: bool) -> list[Path]:
+    if target.is_file():
+        return [target]
+    files: list[Path] = []
+    for entry in sorted(
+        target.iterdir(),
+        key=lambda e: (not e.is_dir(), e.name.lower()),
+    ):
+        if not show_all and entry.name.startswith("."):
+            continue
+        if not show_all and entry.is_dir() and entry.name in IGNORE_DIRS:
+            continue
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            files.extend(_collect_pack_files(entry, show_all))
+        elif entry.is_file():
+            files.append(entry)
+    return files
+
+
+@tool(
+    "pack",
+    "pack [-a|--all] [--hash] [path...]",
+    "Dump full files cleanly (no line#hash noise unless --hash is passed); skips dotfiles, IGNORE_DIRS, and binaries.",
+)
+def cmd_pack(args: list[str], _payload: str) -> int:
+    show_all = False
+    with_hash = False
+    paths: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            paths.extend(args[i + 1 :])
+            break
+        if tok in ("-a", "--all"):
+            show_all = True
+            i += 1
+        elif tok == "--hash":
+            with_hash = True
+            i += 1
+        else:
+            paths.append(tok)
+            i += 1
+
+    targets = paths or ["."]
+    collected: list[Path] = []
+    rc = 0
+    for target in targets:
+        root = Path(target)
+        if not root.exists():
+            rc = fail(f"ERROR: path not found: {target}")
+            continue
+        collected.extend(_collect_pack_files(root, show_all))
+
+    total_files = 0
+    total_lines = 0
+    for p in collected:
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:8192]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        total_files += 1
+        total_lines += len(lines)
+        if with_hash:
+            body = "".join(
+                f"{idx:>4}#{line_hash(ln)}| {ln}" for idx, ln in enumerate(lines, 1)
+            )
+        else:
+            body = text
+        print_block(f"{p} ({len(lines)} lines)", body)
+
+    HUMAN.read_op(f"pack ({total_files} files, {total_lines} lines)")
+    return rc

@@ -36,109 +36,110 @@ def find_agents_files(start: Path) -> list[Path]:
     return found
 
 
-def print_help() -> None:
+CORE_HELP_CMDS = {"tree", "pack", "files", "hashline", "write", "sh", "python"}
+
+
+def print_help(full: bool = False) -> None:
     cwd = Path.cwd().resolve()
     lines = [
         "# Human-Harness (`hh`) Protocol",
         "",
         f"Working directory (`cwd`): `{cwd}`",
         "You have no direct shell access. I will pipe your command block into `hh` (stdin batch mode or `hh clip`) and paste back the output.",
-        "Keep responses terse. If you need to ask me a question or confirm a decision, write it in plain Markdown **below** the command code block.",
+        "Before editing, you may write a brief plan (2–5 lines) above the command block to keep invariants clear. Do not summarize edits after the block; put any questions in plain Markdown **below** it.",
         "",
-        "## Available Commands",
+        "## Workflow (Two-Phase)",
+        "1. **Read full context first:** Run `tree` to see file line counts, then `pack <dir>` (clean code, no hash noise) or `files <path...>` (with `line#hash` anchors) to read the whole relevant module in one round.",
+        "2. **Edit & verify:** Once you have complete context, edit in the next round. Prefer `hashline` after `files`/`pack --hash` (or `write` for small full rewrites), and verify with `sh`/`python`.",
+        "3. **Code style:** Prefer imports over fully qualified names (FQNs) whenever the language supports them.",
+        "",
+        "## Available Commands" if full else "## Core Commands",
     ]
-    for usage, desc, _ in REGISTRY.values():
-        lines.append(f"- `{usage}` — {desc}")
+    for name, (usage, desc, _) in REGISTRY.items():
+        if full or name in CORE_HELP_CMDS:
+            lines.append(f"- `{usage}` — {desc}")
+    if not full:
+        extra = [name for name in REGISTRY if name not in CORE_HELP_CMDS]
+        if extra:
+            lines.append(
+                f"- *More commands (run `hh --help-all` for usage/examples):* {', '.join(f'`{n}`' for n in extra)}"
+            )
 
-    lines.extend(
-        [
-            "",
-            "## Searching, Listing & Git",
-            "- There are NO built-in `grep` or `git` commands. Use `sh` directly:",
-            '  - `sh rg -n "pattern" src` (use `rg` for search, `tree` for structure + line counts, `fd` / `ls` for files)',
-            "  - `sh git status -s && git diff -U2` (all git operations go through `sh`)",
-            "- Prefer reading full files with `files` when they are small or medium so you have complete context and `line#hash` anchors before editing. Use `outline` + `sym` (or `slice`) for very large files.",
-            "",
-            "## Shell / Python Runtime & Log Spilling",
-            "- Subprocesses run with `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, ANSI stripped, and a default 60s timeout (override with `-t <sec>`, `0` disables).",
-            "- When you expect long output (builds, test suites, verbose diffs), pass `--log` (auto temp path), `--log=<path>`, or `-o <path>` (optional `--head N`, `--tail N`, default 30/80). Full output is saved to disk while stdout shows head, error highlights from the middle, and tail.",
-            "  - Example: `sh -t 180 --log ./gradlew assembleDebug`",
-            "",
-            "## Step Comments & Change Tracking",
-            "- Prefix each logical step with a standalone `# comment` line (e.g. `# 1. Update null check`).",
-            "- `hh` prints `#` step comments, real unified diffs, risk flags, and `sh`/`python` file side-effects **directly to the user's terminal (`/dev/tty`)** — they are NOT copied back to you.",
-            "- Do NOT waste tokens summarizing your own edits; let `#` comments state *why*, and `hh` shows the user *what* actually changed.",
-            "",
-            "## Input Rules",
-            "- Output commands in **one plain code block**, one command per line, without any `hh` / `hh.py` prefix.",
-            "- Trailing `\\` joins the next line (line continuation). Blank lines are ignored; standalone `#` lines outside heredocs are printed as step labels for the user.",
-            "- Use distinct heredoc delimiters (e.g. `python <<'PYEOF'`, `patch <<'PATCH'`, `write f <<'FILE_EOF'`) so nested `EOF` never closes early.",
-            "- `sh` also recognizes embedded heredocs (e.g. `sh cat <<'EOF' > out.txt` or `sh cmd <<'EOF' && echo ok`) and passes the full script to `bash`.",
-            "- Edit commands automatically echo nearby updated `line#hash|` context on success, and fuzzy/conflict `line#hash|` hints on failure.",
-            "- Direct CLI mode is disabled; `hh` only reads commands from stdin (`hh | wl-copy`, `hh --help`, or `hh clip` to run from clipboard).",
-            "",
-            "## Code Style & Editing Preferences",
-            "- Prefer `hashline` as the default edit tool after reading files with `files`/`slice`/`outline`/`sym` — exact `line#hash` anchors prevent drift and save tokens.",
-            "- Prefer imports over fully qualified names (FQNs) whenever the language supports them.",
-            "",
-            "## Choosing an Edit Tool",
-            "- `hashline`: Default and preferred after reading `line#hash` anchors — minimal context, exact line anchors.",
-            "- `patch`: Multi-block exact `SEARCH/REPLACE` (empty `SEARCH` creates a new file).",
-            "- `sloppy`: Same `SEARCH/REPLACE` format, tolerant of trailing whitespace, indentation drift, and minor typos.",
-            "- `apply_patch`: Unified `*** Begin Patch` / `*** End Patch` (`Add`/`Update`/`Delete`/`Move to`).",
-            "- `replace`: Quick **single-line only** literal or `--regex` replacement (use `patch`/`hashline` for multiline).",
-            "- `write`: Create or completely overwrite a file (auto-creates parent directories).",
-            "- `ast-grep edit`: Structural AST rewrite across files (add `-n`/`--dry-run` to preview first).",
-            "",
-            "## Edit Format Examples",
-            "```text",
-            "# 1. Update foo and insert guard",
-            "hashline path/to/file.kt <<'EOF'",
-            "REPLACE 12#a3f..14#b91",
-            "new line 1",
-            "new line 2",
-            "END",
-            "AFTER 20#c0d",
-            "inserted line",
-            "END",
-            "BEFORE 1#f42",
-            "// header",
-            "END",
-            "DELETE 30#7e1..32#90a",
-            "EOF",
-            "",
-            "# 2. Exact SEARCH/REPLACE patch",
-            "patch <<'EOF'",
-            "FILE: path/to/file.ext",
-            "<<<<<<< SEARCH",
-            "exact existing lines (leave empty to create a new file)",
-            "=======",
-            "replacement lines",
-            ">>>>>>> REPLACE",
-            "EOF",
-            "",
-            "# 3. Unified patch",
-            "apply_patch <<'EOF'",
-            "*** Begin Patch",
-            "*** Update File: path/to/file.ext",
-            "@@ context hint",
-            " unchanged line",
-            "-removed line",
-            "+added line",
-            "*** End Patch",
-            "EOF",
-            "",
-            "# 4. Preview structural rewrite",
-            "ast-grep edit -l kotlin -n src <<'EOF'",
-            "<<<<<<< PATTERN",
-            "foo($A, $B)",
-            "=======",
-            "bar($B, $A)",
-            ">>>>>>> REWRITE",
-            "EOF",
-            "```",
-        ]
-    )
+    common_tail = [
+        "",
+        "## Input Rules",
+        "- Output commands in **one plain code block**, one command per line, without any `hh` / `hh.py` prefix.",
+        "- Trailing `\\` joins the next line. Blank lines are ignored; standalone `#` lines outside heredocs are printed to the user's terminal as step labels.",
+        "- Use distinct heredoc delimiters (e.g. `python <<'PYEOF'`, `write f <<'FILE_EOF'`, `hashline f <<'HASH_EOF'`) so nested `EOF` never closes early.",
+        "- `sh` recognizes embedded heredocs (e.g. `sh cat <<'EOF' > out.txt`) and passes the full script to `bash`.",
+        "- Subprocesses run with `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, and a 60s timeout (`-t SEC`, `0` disables; use `--log` / `--head N` / `--tail N` for long output).",
+        "- Edit commands echo nearby updated `line#hash|` context on success and conflict hints on failure.",
+        "",
+        "## Quick Edit Example (`hashline`)",
+        "```text",
+        "# 1. Update foo and insert guard",
+        "hashline path/to/file.kt <<'HASH_EOF'",
+        "REPLACE 12#a3f..14#b91",
+        "new line 1",
+        "new line 2",
+        "END",
+        "AFTER 20#c0d",
+        "inserted line",
+        "END",
+        "BEFORE 1#f42",
+        "// header",
+        "END",
+        "DELETE 30#7e1..32#90a",
+        "HASH_EOF",
+        "```",
+    ]
+    if full:
+        common_tail.extend(
+            [
+                "",
+                "## Extra Tool Guide",
+                "- `outline` / `sym` / `slice`: Use for very large files when reading the full file is too expensive.",
+                "- `patch`: Multi-block exact `SEARCH/REPLACE` (empty `SEARCH` creates a new file).",
+                "- `sloppy`: Same `SEARCH/REPLACE` format, tolerant of whitespace/indentation drift.",
+                "- `apply_patch`: Unified `*** Begin Patch` / `*** End Patch` (`Add`/`Update`/`Delete`/`Move to`).",
+                "- `replace`: Quick **single-line only** literal or `--regex` replacement.",
+                "- `ast-grep edit`: Structural AST rewrite across files (`-n`/`--dry-run` to preview).",
+                "",
+                "## Extra Format Examples",
+                "```text",
+                "# Exact SEARCH/REPLACE patch",
+                "patch <<'PATCH'",
+                "FILE: path/to/file.ext",
+                "<<<<<<< SEARCH",
+                "exact existing lines (leave empty to create a new file)",
+                "=======",
+                "replacement lines",
+                ">>>>>>> REPLACE",
+                "PATCH",
+                "",
+                "# Unified patch",
+                "apply_patch <<'APATCH'",
+                "*** Begin Patch",
+                "*** Update File: path/to/file.ext",
+                "@@ context hint",
+                " unchanged line",
+                "-removed line",
+                "+added line",
+                "*** End Patch",
+                "APATCH",
+                "",
+                "# Preview structural rewrite",
+                "ast-grep edit -l kotlin -n src <<'AST'",
+                "<<<<<<< PATTERN",
+                "foo($A,$B)",
+                "=======",
+                "bar($B,$A)",
+                ">>>>>>> REWRITE",
+                "AST",
+                "```",
+            ]
+        )
+    lines.extend(common_tail)
 
     agents_files = find_agents_files(cwd)
     for af in agents_files:
@@ -363,7 +364,10 @@ def run_stream(stream: TextIO) -> int:
                 cmd, raw_rest = m.group(1), m.group(2) or ""
 
             if cmd in ("-h", "--help", "help"):
-                print_help()
+                print_help(full=False)
+                continue
+            if cmd in ("--help-all", "help-all"):
+                print_help(full=True)
                 continue
 
             if cmd not in REGISTRY:
@@ -451,7 +455,10 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(run_clip(args[1:], _get_help))
 
     if len(args) == 1 and args[0] in ("-h", "--help"):
-        print_help()
+        print_help(full=False)
+        return
+    if len(args) == 1 and args[0] == "--help-all":
+        print_help(full=True)
         return
 
     if args:

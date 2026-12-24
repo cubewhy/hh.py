@@ -49,10 +49,11 @@ def print_help(full: bool = False) -> None:
         "Before editing, you may write a brief plan (2–5 lines) above the command block to keep invariants clear. Do not summarize edits after the block; put any questions in plain Markdown **below** it.",
         "",
         "## Workflow (Two-Phase)",
-        "1. **Read full context first:** Run `tree` to see file line counts, then `pack <dir>` (clean code, no hash noise) or `files <path...>` (with `line#hash` anchors) to read the whole relevant module in one round.",
-        "2. **Edit & verify:** Once you have complete context, edit in the next round. Prefer `hashline` after `files`/`pack --hash` (or `write` for small full rewrites), and verify with `sh`/`python`.",
+        "1. **Read full context first:** Run `tree` to see file line counts, then `pack --hash <path>` / `files <path...>` for files you plan to edit (use plain `pack <dir>` only for read-only reference).",
+        "2. **Edit & verify:** Edit existing files with `hashline` using the exact `line#hash` anchors from the previous output (do NOT fall back to `patch` just to skip reading hashes; use `write` only for new files or full rewrites). Verify with `sh`/`python`.",
         "3. **Prefer imports over FQNs:** Never write verbose fully qualified names (e.g. `foo.bar.Baz`) inline when the language supports imports — use `import <path> \"...\"` to add the import cleanly.",
         "4. **Reuse before writing:** Check existing helpers, components, and registries in the repo before creating new ones — reuse or extend them instead of reinventing the wheel.",
+        "5. **Smoke-test ephemerally:** Verify changes by running quick inline checks via `sh`/`python` heredocs (or temp files under `/tmp` that you delete) instead of writing disposable test files into the repo.",
         "",
         "## Available Commands" if full else "## Core Commands",
     ]

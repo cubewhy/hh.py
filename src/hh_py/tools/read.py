@@ -387,12 +387,15 @@ def _collect_pack_files(target: Path, show_all: bool) -> list[Path]:
 
 @tool(
     "pack",
-    "pack [-a|--all] [--hash] [path...]",
+    "pack [-a|--all] [--hash] [--changed] [path...]",
     "Dump full files cleanly (no line#hash noise unless --hash is passed); skips dotfiles, IGNORE_DIRS, and binaries.",
 )
 def cmd_pack(args: list[str], _payload: str) -> int:
+    from ..snapshot import git_changed_files
+
     show_all = False
     with_hash = False
+    changed_only = False
     paths: list[str] = []
     i = 0
     while i < len(args):
@@ -406,20 +409,36 @@ def cmd_pack(args: list[str], _payload: str) -> int:
         elif tok == "--hash":
             with_hash = True
             i += 1
+        elif tok == "--changed":
+            changed_only = True
+            i += 1
         else:
             paths.append(tok)
             i += 1
 
-    targets = paths or ["."]
     collected: list[Path] = []
     rc = 0
-    for target in targets:
-        root = Path(target)
-        if not root.exists():
-            rc = fail(f"ERROR: path not found: {target}")
-            continue
-        collected.extend(_collect_pack_files(root, show_all))
-
+    if changed_only:
+        changed = git_changed_files()
+        if changed is None:
+            return fail("ERROR: --changed requires a git repository.")
+        if paths:
+            prefixes = [Path(p).resolve() for p in paths]
+            collected = [
+                f
+                for f in changed
+                if any(f.resolve() == pref or pref in f.resolve().parents for pref in prefixes)
+            ]
+        else:
+            collected = changed
+    else:
+        targets = paths or ["."]
+        for target in targets:
+            root = Path(target)
+            if not root.exists():
+                rc = fail(f"ERROR: path not found: {target}")
+                continue
+            collected.extend(_collect_pack_files(root, show_all))
     total_files = 0
     total_lines = 0
     for p in collected:

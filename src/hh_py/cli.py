@@ -52,6 +52,7 @@ def print_help(full: bool = False) -> None:
         "1. **Read full context first:** Run `tree` to see file line counts, then `pack <dir>` (clean code, no hash noise) or `files <path...>` (with `line#hash` anchors) to read the whole relevant module in one round.",
         "2. **Edit & verify:** Once you have complete context, edit in the next round. Prefer `hashline` after `files`/`pack --hash` (or `write` for small full rewrites), and verify with `sh`/`python`.",
         "3. **Code style:** Prefer imports over fully qualified names (FQNs) whenever the language supports them.",
+        "4. **Reuse before writing:** Check existing helpers, components, and registries in the repo before creating new ones — reuse or extend them instead of reinventing the wheel.",
         "",
         "## Available Commands" if full else "## Core Commands",
     ]
@@ -286,13 +287,14 @@ HEREDOC_CMDS = {
 CONSUME_REST_CMDS = {"patch", "sloppy", "apply_patch"}
 
 
-def run_stream(stream: TextIO) -> int:
+def run_stream(stream: TextIO, *, save_undo: bool = True) -> int:
     HUMAN.open_tty()
     try:
         it = iter(stream)
         line_num = 0
         exit_code = 0
         consecutive_unknown = 0
+        undo_saved = not save_undo
 
         while (raw_line := next(it, None)) is not None:
             line_num += 1
@@ -425,6 +427,26 @@ def run_stream(stream: TextIO) -> int:
                     continue
                 args = parsed
 
+            if not TX.active and cmd not in (
+                "tree",
+                "pack",
+                "files",
+                "slice",
+                "outline",
+                "sym",
+                "smell",
+                "dupes",
+                "begin",
+                "savepoint",
+                "commit",
+                "rollback",
+            ):
+                if not undo_saved:
+                    from .tx import save_last_undo
+
+                    save_last_undo(Path.cwd().resolve())
+                    undo_saved = True
+
             _, _, fn = REGISTRY[cmd]
             if fn(args, payload) != 0:
                 exit_code = 1
@@ -461,9 +483,16 @@ def main(argv: list[str] | None = None) -> None:
         print_help(full=True)
         return
 
+    if args and args[0] == "undo":
+        from .tx import run_undo
+
+        rc, msg = run_undo()
+        print(msg, file=sys.stderr if rc != 0 else sys.stdout)
+        raise SystemExit(rc)
+
     if args:
         print(
-            "ERROR: Direct CLI mode is disabled. Pipe commands via stdin or run `hh --help` / `hh clip`.",
+            "ERROR: Direct CLI mode is disabled. Pipe commands via stdin or run `hh --help` / `hh clip` / `hh undo`.",
             file=sys.stderr,
         )
         raise SystemExit(2)

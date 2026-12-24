@@ -25,6 +25,19 @@ def _write_clipboard(text: str) -> bool:
         return False
 
 
+def _build_init_bundle(help_fn: Callable[[], str]) -> str:
+    from .cli import run_stream
+
+    parts = [help_fn().rstrip()]
+    buf = io.StringIO()
+    with redirect_stdout(buf), redirect_stderr(buf):
+        run_stream(io.StringIO("tree -d 2\nsh git status -s\n"), save_undo=False)
+    ctx = buf.getvalue().strip()
+    if ctx:
+        parts.extend(["", "## Initial Workspace Context", ctx])
+    return "\n".join(parts) + "\n"
+
+
 def run_clip(args: list[str], help_fn: Callable[[], str]) -> int:
     """Execute commands from the clipboard and copy combined output back."""
     if args and args[0] in ("-h", "--help"):
@@ -34,8 +47,17 @@ def run_clip(args: list[str], help_fn: Callable[[], str]) -> int:
         print("Copied hh prompt contract to clipboard.", file=sys.stderr)
         return 0
 
+    if args and args[0] == "--init":
+        bundle = _build_init_bundle(help_fn)
+        if not _write_clipboard(bundle):
+            print("ERROR: failed to copy init bundle to clipboard.", file=sys.stderr)
+            return 1
+        line_count = bundle.count("\n")
+        print(f"Copied hh init bundle ({line_count} lines) to clipboard.", file=sys.stderr)
+        return 0
+
     if args:
-        print("Usage: hh clip [-h|--help]", file=sys.stderr)
+        print("Usage: hh clip [-h|--help|--init]", file=sys.stderr)
         return 2
 
     content = _read_clipboard()

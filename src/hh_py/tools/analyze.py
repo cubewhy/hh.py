@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,6 +12,7 @@ from pathlib import Path
 from ..config import DIFF_MAX_FILE_BYTES, IGNORE_DIRS, SNAPSHOT_MAX_WALK_FILES, TSNode, tool
 from ..langs import LangSpec, all_code_exts, get_lang_for_path
 from ..runtime import fail
+from ..snapshot import git_changed_files
 from ..text_utils import line_hash
 from ..treesitter import (
     CALLABLE_KINDS,
@@ -23,48 +23,9 @@ from ..treesitter import (
 )
 
 
-def _git_changed_files() -> list[Path] | None:
-    try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain", "-uall"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    exts = all_code_exts()
-    out: list[Path] = []
-    seen: set[Path] = set()
-    for raw in proc.stdout.splitlines():
-        if len(raw) < 4:
-            continue
-        entry = raw[3:].strip()
-        if " -> " in entry:
-            entry = entry.split(" -> ", 1)[1].strip()
-        if entry.startswith('"') and entry.endswith('"'):
-            entry = entry[1:-1]
-        p = Path(entry)
-        if not p.is_file() or p.suffix.lower() not in exts:
-            continue
-        try:
-            if p.stat().st_size > DIFF_MAX_FILE_BYTES:
-                continue
-        except OSError:
-            continue
-        rp = p.resolve()
-        if rp not in seen:
-            seen.add(rp)
-            out.append(p)
-    return out
-
-
 def _iter_code_files(paths: list[str], changed_only: bool = False) -> list[Path]:
     if changed_only:
-        changed = _git_changed_files()
+        changed = git_changed_files(all_code_exts())
         if changed is not None:
             if not paths:
                 return changed

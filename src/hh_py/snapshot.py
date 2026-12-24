@@ -142,6 +142,45 @@ def git_show_head(root: Path, rel: str) -> Any:
     return out.replace("\r\n", "\n")
 
 
+def git_changed_files(exts: set[str] | None = None) -> list[Path] | None:
+    """Return existing modified/untracked files from git status, optionally filtered by suffix."""
+    if not shutil.which("git"):
+        return None
+    rc, top_out, _, timed_out = run_cmd(
+        ["git", "rev-parse", "--show-toplevel"], timeout=GIT_SNAPSHOT_TIMEOUT
+    )
+    if rc != 0 or timed_out or not top_out.strip():
+        return None
+    root = Path(top_out.strip())
+
+    rc_s, st_out, _, t_s = run_cmd(
+        ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "-uall"],
+        timeout=GIT_SNAPSHOT_TIMEOUT,
+    )
+    if rc_s != 0 or t_s:
+        return None
+
+    status_map = parse_git_status_z(st_out)
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for rel in sorted(status_map):
+        p = root / rel
+        if not p.is_file():
+            continue
+        if exts is not None and p.suffix.lower() not in exts:
+            continue
+        try:
+            if p.stat().st_size > DIFF_MAX_FILE_BYTES:
+                continue
+        except OSError:
+            continue
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    return out
+
+
 def display_rel(root: Path, rel: str) -> str:
     abs_p = (root / rel).resolve()
     cwd = Path.cwd().resolve()

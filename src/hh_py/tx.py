@@ -164,3 +164,61 @@ class TransactionManager:
 
 
 TX = TransactionManager()
+
+UNDO_ROOT = Path(tempfile.gettempdir()) / "hh_last_undo"
+
+
+def _undo_dir_for(root: Path) -> Path:
+    import hashlib
+
+    key = hashlib.sha1(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    return UNDO_ROOT / key
+
+
+def save_last_undo(root: Path) -> int:
+    """Snapshot the workspace into a persistent single-step undo slot."""
+    import json
+
+    resolved = root.resolve()
+    slot = _undo_dir_for(resolved)
+    if slot.exists():
+        shutil.rmtree(slot, ignore_errors=True)
+    snap_dir = slot / "files"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    mgr = TransactionManager()
+    files: list[str] = []
+    for rel in mgr._walk_files(resolved):
+        src = resolved / rel
+        dst = snap_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(src, dst)
+            files.append(rel)
+        except OSError:
+            continue
+    meta = {"root": str(resolved), "files": files}
+    (slot / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return len(files)
+
+
+def run_undo(root: Path | None = None) -> tuple[int, str]:
+    """Restore the most recent hh batch snapshot for root (default cwd)."""
+    import json
+
+    resolved = (root or Path.cwd()).resolve()
+    slot = _undo_dir_for(resolved)
+    meta_path = slot / "meta.json"
+    if not meta_path.is_file():
+        return 1, f"Nothing to undo for {resolved}."
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 1, f"ERROR: corrupted undo metadata at {meta_path}."
+    snap = _Snap(
+        backup_dir=slot / "files",
+        files={rel: True for rel in meta.get("files", [])},
+    )
+    mgr = TransactionManager()
+    mod, cre, dlt = mgr._restore_snap(resolved, snap)
+    shutil.rmtree(slot, ignore_errors=True)
+    return 0, f"UNDO (restored {mod} modified, removed {cre} created, recovered {dlt} deleted)"

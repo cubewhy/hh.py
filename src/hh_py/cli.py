@@ -54,10 +54,10 @@ def print_help() -> None:
         [
             "",
             "## Searching, Listing & Git",
-            "- There are NO built-in `grep`, `tree`, or `git` commands. Use `sh` directly:",
-            '  - `sh rg -n "pattern" src` (use `rg` for search, `fd` / `find` / `ls` for files)',
+            "- There are NO built-in `grep` or `git` commands. Use `sh` directly:",
+            '  - `sh rg -n "pattern" src` (use `rg` for search, `tree` for structure + line counts, `fd` / `ls` for files)',
             "  - `sh git status -s && git diff -U2` (all git operations go through `sh`)",
-            "- Prefer `outline <file>` then `sym <file> <name>` (or `slice`) instead of dumping whole large files.",
+            "- Prefer reading full files with `files` when they are small or medium so you have complete context and `line#hash` anchors before editing. Use `outline` + `sym` (or `slice`) for very large files.",
             "",
             "## Shell / Python Runtime & Log Spilling",
             "- Subprocesses run with `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, ANSI stripped, and a default 60s timeout (override with `-t <sec>`, `0` disables).",
@@ -71,13 +71,18 @@ def print_help() -> None:
             "",
             "## Input Rules",
             "- Output commands in **one plain code block**, one command per line, without any `hh` / `hh.py` prefix.",
-            "- Blank lines are ignored; standalone `#` lines outside heredocs are printed as step labels for the user.",
+            "- Trailing `\\` joins the next line (line continuation). Blank lines are ignored; standalone `#` lines outside heredocs are printed as step labels for the user.",
             "- Use distinct heredoc delimiters (e.g. `python <<'PYEOF'`, `patch <<'PATCH'`, `write f <<'FILE_EOF'`) so nested `EOF` never closes early.",
+            "- `sh` also recognizes embedded heredocs (e.g. `sh cat <<'EOF' > out.txt` or `sh cmd <<'EOF' && echo ok`) and passes the full script to `bash`.",
             "- Edit commands automatically echo nearby updated `line#hash|` context on success, and fuzzy/conflict `line#hash|` hints on failure.",
             "- Direct CLI mode is disabled; `hh` only reads commands from stdin (`hh | wl-copy`, `hh --help`, or `hh clip` to run from clipboard).",
             "",
+            "## Code Style & Editing Preferences",
+            "- Prefer `hashline` as the default edit tool after reading files with `files`/`slice`/`outline`/`sym` — exact `line#hash` anchors prevent drift and save tokens.",
+            "- Prefer imports over fully qualified names (FQNs) whenever the language supports them.",
+            "",
             "## Choosing an Edit Tool",
-            "- `hashline`: Preferred after `files`/`slice`/`outline`/`sym` — edits by exact `line#hash` anchors with minimal context.",
+            "- `hashline`: Default and preferred after reading `line#hash` anchors — minimal context, exact line anchors.",
             "- `patch`: Multi-block exact `SEARCH/REPLACE` (empty `SEARCH` creates a new file).",
             "- `sloppy`: Same `SEARCH/REPLACE` format, tolerant of trailing whitespace, indentation drift, and minor typos.",
             "- `apply_patch`: Unified `*** Begin Patch` / `*** End Patch` (`Add`/`Update`/`Delete`/`Move to`).",
@@ -167,6 +172,101 @@ def consume_heredoc(
     return None, line_num
 
 
+
+_EMBEDDED_HEREDOC_RE = re.compile(
+    r"<<(-?)\s*(?:'([A-Za-z0-9_.-]+)'|\"([A-Za-z0-9_.-]+)\"|([A-Za-z_][A-Za-z0-9_-]*))"
+)
+
+
+def _has_line_continuation(text: str) -> bool:
+    n = 0
+    for ch in reversed(text):
+        if ch == "\\":
+            n += 1
+        else:
+            break
+    return n % 2 == 1
+
+
+def _read_logical_line(
+    it: Iterator[str], first_line: str, line_num: int
+) -> tuple[str, int]:
+    parts: list[str] = []
+    cur = first_line.rstrip("\r\n")
+    while _has_line_continuation(cur):
+        parts.append(cur[:-1])
+        nxt = next(it, None)
+        if nxt is None:
+            return "".join(parts) + "\\", line_num
+        line_num += 1
+        cur = nxt.rstrip("\r\n")
+    parts.append(cur)
+    return "".join(parts), line_num
+
+
+def _find_sh_heredocs(line: str) -> list[tuple[str, bool]]:
+    """Find unquoted heredoc delimiters in a shell command line."""
+    found: list[tuple[str, bool]] = []
+    i = 0
+    in_single = False
+    in_double = False
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3  # here-string (<<<)
+                continue
+            m = _EMBEDDED_HEREDOC_RE.match(line, i)
+            if m:
+                strip_tabs = bool(m.group(1))
+                delim = m.group(2) or m.group(3) or m.group(4)
+                found.append((delim, strip_tabs))
+                i = m.end()
+                continue
+        i += 1
+    return found
+
+
+def _consume_raw_heredoc(
+    it: Iterator[str], delim: str, strip_tabs: bool, line_num: int
+) -> tuple[str | None, int]:
+    buf: list[str] = []
+    while (next_line := next(it, None)) is not None:
+        line_num += 1
+        buf.append(next_line)
+        cmp_line = (next_line.lstrip("\t") if strip_tabs else next_line).rstrip("\r\n")
+        if cmp_line == delim:
+            return "".join(buf), line_num
+    fail(f"ERROR [line {line_num}]: unterminated heredoc '{delim}'.")
+    return None, line_num
+
 RAW_LINE_CMDS = {"sh", "python"}
 
 
@@ -206,24 +306,61 @@ def run_stream(stream: TextIO) -> int:
                         HUMAN.step(comment)
                 continue
 
+            logical, line_num = _read_logical_line(it, raw_line, line_num)
+            stripped = logical.strip()
+            if not stripped:
+                continue
+
             stripped = re.sub(r"^(?:\./)?hh(?:\.py)?\s+", "", stripped)
             heredoc_match = HEREDOC_RE.search(stripped)
             strip_tabs = False
             delim: str | None = None
             cmd_part = stripped
-            if heredoc_match:
-                strip_tabs = bool(heredoc_match.group(1))
-                delim = (
-                    heredoc_match.group(2)
-                    or heredoc_match.group(3)
-                    or heredoc_match.group(4)
-                )
-                cmd_part = stripped[: heredoc_match.start()].strip()
+            sh_embedded = False
 
-            m = FIRST_TOKEN_RE.match(cmd_part)
-            if not m:
-                continue
-            cmd, raw_rest = m.group(1), m.group(2) or ""
+            m_raw = FIRST_TOKEN_RE.match(stripped)
+            if m_raw and m_raw.group(1) == "sh":
+                raw_sh = m_raw.group(2) or ""
+                sh_heredocs = _find_sh_heredocs(raw_sh)
+                if sh_heredocs:
+                    before_hd = (
+                        stripped[: heredoc_match.start()].strip()
+                        if heredoc_match
+                        else ""
+                    )
+                    m_b = FIRST_TOKEN_RE.match(before_hd) if before_hd else None
+                    before_args = (m_b.group(2) or "").strip() if m_b else ""
+                    has_cmd = bool(
+                        before_args
+                        and not all(t.startswith("-") for t in before_args.split())
+                    )
+                    if not heredoc_match or has_cmd:
+                        cmd = "sh"
+                        sh_embedded = True
+                        chunks = [raw_sh + "\n"]
+                        for h_delim, h_strip in sh_heredocs:
+                            body, line_num = _consume_raw_heredoc(
+                                it, h_delim, h_strip, line_num
+                            )
+                            if body is None:
+                                return 1
+                            chunks.append(body)
+                        raw_rest = "".join(chunks)
+
+            if not sh_embedded:
+                if heredoc_match:
+                    strip_tabs = bool(heredoc_match.group(1))
+                    delim = (
+                        heredoc_match.group(2)
+                        or heredoc_match.group(3)
+                        or heredoc_match.group(4)
+                    )
+                    cmd_part = stripped[: heredoc_match.start()].strip()
+
+                m = FIRST_TOKEN_RE.match(cmd_part)
+                if not m:
+                    continue
+                cmd, raw_rest = m.group(1), m.group(2) or ""
 
             if cmd in ("-h", "--help", "help"):
                 print_help()
@@ -246,7 +383,9 @@ def run_stream(stream: TextIO) -> int:
             consecutive_unknown = 0
 
             payload = ""
-            if delim is not None:
+            if sh_embedded:
+                pass
+            elif delim is not None:
                 if cmd not in HEREDOC_CMDS:
                     fail(
                         f"ERROR [line {line_num}]: heredoc is not supported for '{cmd}'."

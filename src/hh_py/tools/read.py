@@ -7,7 +7,7 @@ import sys
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from ..config import DEFAULT_TIMEOUT, tool
+from ..config import DEFAULT_TIMEOUT, IGNORE_DIRS, tool
 from ..log import HUMAN
 from ..runtime import fail, parse_timeout_value, print_block
 from ..text_utils import line_hash, read_lines
@@ -243,4 +243,122 @@ def cmd_sym(args: list[str], _payload: str) -> int:
                 f"... ({len(hits) - cap} more matches for '{q}' in '{p}'; qualify with Parent.name)",
                 file=sys.stderr,
             )
+    return rc
+
+
+def _count_file_lines(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return "unreadable"
+    if b"\x00" in data[:8192]:
+        return "binary"
+    if not data:
+        return "0"
+    return str(data.count(b"\n") + (0 if data.endswith(b"\n") else 1))
+
+
+def _render_tree(
+    root: Path,
+    prefix: str,
+    depth: int,
+    max_depth: int | None,
+    show_all: bool,
+    out: list[str],
+    stats: list[int],
+) -> None:
+    try:
+        entries = sorted(
+            root.iterdir(),
+            key=lambda e: (not e.is_dir(), e.name.lower()),
+        )
+    except OSError as err:
+        out.append(f"{prefix}└── [error: {err.strerror}]")
+        return
+
+    visible: list[Path] = []
+    for entry in entries:
+        if not show_all and entry.name.startswith("."):
+            continue
+        if not show_all and entry.is_dir() and entry.name in IGNORE_DIRS:
+            continue
+        visible.append(entry)
+
+    for idx, entry in enumerate(visible):
+        is_last = idx == len(visible) - 1
+        connector = "└── " if is_last else "├── "
+        if entry.is_symlink():
+            try:
+                target = entry.readlink()
+            except OSError:
+                target = Path("?")
+            out.append(f"{prefix}{connector}{entry.name} -> {target}")
+            continue
+        if entry.is_dir():
+            stats[0] += 1
+            out.append(f"{prefix}{connector}{entry.name}/")
+            if max_depth is None or depth < max_depth:
+                ext = "    " if is_last else "│   "
+                _render_tree(
+                    entry, prefix + ext, depth + 1, max_depth, show_all, out, stats
+                )
+        else:
+            count = _count_file_lines(entry)
+            stats[1] += 1
+            if count.isdigit():
+                stats[2] += int(count)
+                suffix = f" ({count} lines)"
+            else:
+                suffix = f" ({count})"
+            out.append(f"{prefix}{connector}{entry.name}{suffix}")
+
+
+@tool(
+    "tree",
+    "tree [-d DEPTH] [-a|--all] [path...]",
+    "Print directory tree with per-file line counts (skips dotfiles and IGNORE_DIRS by default).",
+)
+def cmd_tree(args: list[str], _payload: str) -> int:
+    max_depth: int | None = None
+    show_all = False
+    paths: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            paths.extend(args[i + 1 :])
+            break
+        if tok in ("-d", "--depth"):
+            if i + 1 >= len(args):
+                return fail(f"ERROR: missing value for {tok}.")
+            try:
+                max_depth = max(1, int(args[i + 1]))
+            except ValueError:
+                return fail(f"ERROR: invalid depth '{args[i + 1]}'.")
+            i += 2
+        elif tok in ("-a", "--all"):
+            show_all = True
+            i += 1
+        else:
+            paths.append(tok)
+            i += 1
+
+    targets = paths or ["."]
+    rc = 0
+    for target in targets:
+        root = Path(target)
+        if not root.exists():
+            rc = fail(f"ERROR: path not found: {target}")
+            continue
+        if root.is_file():
+            count = _count_file_lines(root)
+            HUMAN.read_op(f"tree {target}")
+            print_block(f"{target} ({count} lines)", target)
+            continue
+        out = [f"{target.rstrip('/') or '.'}/"]
+        stats = [0, 0, 0]  # dirs, files, lines
+        _render_tree(root, "", 1, max_depth, show_all, out, stats)
+        summary = f"{stats[0]} dirs, {stats[1]} files, {stats[2]} lines"
+        HUMAN.read_op(f"tree {target} ({summary})")
+        print_block(f"{target} ({summary})", "\n".join(out))
     return rc

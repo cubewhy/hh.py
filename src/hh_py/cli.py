@@ -36,7 +36,7 @@ def find_agents_files(start: Path) -> list[Path]:
     return found
 
 
-CORE_HELP_CMDS = {"tree", "pack", "files", "hashline", "write", "import", "sh", "python"}
+CORE_HELP_CMDS = {"tree", "pack", "files", "hash", "hashline", "write", "import", "sh", "python"}
 
 
 def print_help(full: bool = False) -> None:

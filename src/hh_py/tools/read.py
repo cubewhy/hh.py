@@ -1,4 +1,4 @@
-"""Read-only inspection commands: files, slice, outline, sym."""
+"""Read-only inspection commands: files, slice, hash, outline, sym, tree, pack."""
 
 from __future__ import annotations
 
@@ -70,6 +70,61 @@ def cmd_slice(args: list[str], _payload: str) -> int:
             for i in range(start, end + 1)
         )
         print_block(f"{p}:{start}-{end} (total {len(lines)})", body)
+    return rc
+
+
+def _parse_line_spec(spec: str, total: int) -> tuple[list[int] | None, str | None]:
+    selected: set[int] = set()
+    for part in spec.split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            return None, f"invalid line spec '{part}'"
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else start
+        if end < start:
+            return None, f"range end precedes start in '{part}'"
+        if start < 1 or end > total:
+            return None, f"range {start}-{end} out of bounds (total {total} lines)"
+        selected.update(range(start, end + 1))
+    return sorted(selected), None
+
+
+@tool(
+    "hash",
+    "hash <path[:line|start-end[,...]]> [...]",
+    "Batch-print line#hash anchors for specific line(s), ranges, or whole files.",
+)
+def cmd_hash(args: list[str], _payload: str) -> int:
+    if not args:
+        return fail("Usage: hash <path[:line|start-end[,...]]> [...]")
+    rc = 0
+    for arg in args:
+        m = re.fullmatch(r"(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", arg)
+        if m:
+            path_str, line_spec = m.groups()
+        else:
+            path_str, line_spec = arg, None
+        try:
+            p, lines = read_lines(path_str)
+        except FileNotFoundError as err:
+            rc = fail(str(err))
+            continue
+        if line_spec is None:
+            nums = list(range(1, len(lines) + 1))
+            header = f"{p} ({len(lines)} lines)"
+            op_label = f"hash {p} ({len(lines)} lines)"
+        else:
+            nums, err_msg = _parse_line_spec(line_spec, len(lines))
+            if err_msg or nums is None:
+                rc = fail(f"ERROR [{arg}]: {err_msg}")
+                continue
+            header = f"{p}:{line_spec} ({len(nums)} line(s), total {len(lines)})"
+            op_label = f"hash {p}:{line_spec}"
+        HUMAN.read_op(op_label)
+        body = "".join(
+            f"{i:>4}#{line_hash(lines[i - 1])}| {lines[i - 1]}" for i in nums
+        )
+        print_block(header, body)
     return rc
 
 

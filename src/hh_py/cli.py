@@ -36,7 +36,7 @@ def find_agents_files(start: Path) -> list[Path]:
     return found
 
 
-CORE_HELP_CMDS = {"tree", "pack", "files", "hashline", "write", "sh", "python"}
+CORE_HELP_CMDS = {"tree", "pack", "files", "hashline", "write", "import", "sh", "python"}
 
 
 def print_help(full: bool = False) -> None:
@@ -51,7 +51,7 @@ def print_help(full: bool = False) -> None:
         "## Workflow (Two-Phase)",
         "1. **Read full context first:** Run `tree` to see file line counts, then `pack <dir>` (clean code, no hash noise) or `files <path...>` (with `line#hash` anchors) to read the whole relevant module in one round.",
         "2. **Edit & verify:** Once you have complete context, edit in the next round. Prefer `hashline` after `files`/`pack --hash` (or `write` for small full rewrites), and verify with `sh`/`python`.",
-        "3. **Code style:** Prefer imports over fully qualified names (FQNs) whenever the language supports them.",
+        "3. **Prefer imports over FQNs:** Never write verbose fully qualified names (e.g. `foo.bar.Baz`) inline when the language supports imports — use `import <path> \"...\"` to add the import cleanly.",
         "4. **Reuse before writing:** Check existing helpers, components, and registries in the repo before creating new ones — reuse or extend them instead of reinventing the wheel.",
         "",
         "## Available Commands" if full else "## Core Commands",
@@ -281,6 +281,7 @@ HEREDOC_CMDS = {
     "sloppy",
     "hashline",
     "apply_patch",
+    "import",
 }
 
 

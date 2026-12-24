@@ -494,18 +494,17 @@ def collect_symbols(
         recurse(node.children, next_outer=outer_start_1)
 
 
-def parse_file_symbols(
+def parse_file_ast(
     path: Path,
     *,
     scope: str | None = None,
     timeout: float | None = DEFAULT_TIMEOUT,
-    max_depth: int = 3,
-) -> tuple[list[Symbol], list[str], bool, str | None]:
+) -> tuple[list[TSNode], list[bytes], list[str], bool, str | None]:
     ts_exe = shutil.which("tree-sitter")
     if not ts_exe:
-        return [], [], False, "ERROR: 'tree-sitter' CLI binary not found in PATH."
+        return [], [], [], False, "ERROR: 'tree-sitter' CLI binary not found in PATH."
     if not path.is_file():
-        return [], [], False, f"ERROR: '{path}' is not a readable file."
+        return [], [], [], False, f"ERROR: '{path}' is not a readable file."
 
     cmd = [ts_exe, "parse"]
     if scope:
@@ -515,18 +514,33 @@ def parse_file_symbols(
 
     rc, stdout, stderr, timed_out = run_cmd(cmd, timeout=timeout)
     if timed_out:
-        return [], [], False, f"ERROR: tree-sitter timed out parsing '{path}'."
+        return [], [], [], False, f"ERROR: tree-sitter timed out parsing '{path}'."
     if not stdout.strip():
         msg = strip_ansi(stderr).strip() or f"tree-sitter exited with code {rc}"
-        return [], [], False, f"ERROR: {msg}"
+        return [], [], [], False, f"ERROR: {msg}"
 
     raw_bytes = path.read_bytes()
     raw_lines = raw_bytes.splitlines(keepends=True)
     src_lines = raw_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
     roots = parse_ts_sexp(stdout)
+    return roots, raw_lines, src_lines, (rc != 0), None
+
+
+def parse_file_symbols(
+    path: Path,
+    *,
+    scope: str | None = None,
+    timeout: float | None = DEFAULT_TIMEOUT,
+    max_depth: int = 3,
+) -> tuple[list[Symbol], list[str], bool, str | None]:
+    roots, raw_lines, src_lines, has_errs, err = parse_file_ast(
+        path, scope=scope, timeout=timeout
+    )
+    if err:
+        return [], [], False, err
     symbols: list[Symbol] = []
     collect_symbols(roots, raw_lines, src_lines, symbols, max_depth=max_depth)
-    return symbols, src_lines, (rc != 0), None
+    return symbols, src_lines, has_errs, None
 
 
 def find_ast_grep() -> str | None:

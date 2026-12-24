@@ -50,7 +50,7 @@ def print_help(full: bool = False) -> None:
         "",
         "## Workflow (Two-Phase)",
         "1. **Read full context first:** Run `tree` to see file line counts, then `pack --hash <path>` / `files <path...>` for files you plan to edit (use plain `pack <dir>` only for read-only reference).",
-        "2. **Edit & verify:** Edit existing files with `hashline` using the exact `line#hash` anchors from the previous output (do NOT fall back to `patch` just to skip reading hashes; use `write` only for new files or full rewrites). Verify with `sh`/`python`.",
+        "2. **Edit & verify:** Edit existing files with `hashline` using the exact `line#hash` anchors from the previous output (batch all edits for the same file into a single `hashline` call so pre-edit anchors stay valid; if you edit the same file again, use the newly echoed anchors; do NOT fall back to `patch` just to skip reading hashes; use `write` only for new files or full rewrites). Verify with `sh`/`python`.",
         "3. **Prefer imports over FQNs:** Never write verbose fully qualified names (e.g. `foo.bar.Baz`) inline when the language supports imports — use `import <path> \"...\"` to add the import cleanly.",
         "4. **Reuse before writing:** Check existing helpers, components, and registries in the repo before creating new ones — reuse or extend them instead of reinventing the wheel.",
         "5. **Smoke-test ephemerally:** Verify changes by running quick inline checks via `sh`/`python` heredocs (or temp files under `/tmp` that you delete) instead of writing disposable test files into the repo.",

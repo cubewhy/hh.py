@@ -73,7 +73,7 @@ def print_help(full: bool = False) -> None:
         "- Output commands in **one plain code block**, one command per line, without any `hh` / `hh.py` prefix.",
         "- Trailing `\\` joins the next line. Blank lines are ignored; standalone `#` lines outside heredocs are printed to the user's terminal as step labels.",
         "- Use distinct heredoc delimiters (e.g. `python <<'PYEOF'`, `write f <<'FILE_EOF'`, `hashline f <<'HASH_EOF'`) so nested `EOF` never closes early.",
-        "- `sh` recognizes embedded heredocs (e.g. `sh cat <<'EOF' > out.txt`) and passes the full script to `bash`.",
+        "- `sh` recognizes embedded heredocs (e.g. `sh cat <<'EOF' > out.txt`) and multiline quoted strings, passing the full script to `bash`.",
         "- Subprocesses run with `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, and a 60s timeout (`-t SEC`, `0` disables; use `--log` / `--head N` / `--tail N` for long output).",
         "- Edit commands echo nearby updated `line#hash|` context on success and conflict hints on failure.",
         "",
@@ -206,6 +206,71 @@ def _read_logical_line(
     parts.append(cur)
     return "".join(parts), line_num
 
+def _update_sh_quote_state(
+    line: str, in_single: bool, in_double: bool
+) -> tuple[bool, bool]:
+    """Update bash single/double quote state across a single line."""
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#":
+            break
+        i += 1
+    return in_single, in_double
+
+
+def _read_sh_quoted_lines(
+    it: Iterator[str], initial: str, line_num: int
+) -> tuple[str | None, int]:
+    """Continue reading lines while single/double quotes remain open in `sh`."""
+    in_single, in_double = _update_sh_quote_state(initial, False, False)
+    if not (in_single or in_double):
+        return initial, line_num
+    parts = [initial]
+    while in_single or in_double:
+        nxt = next(it, None)
+        if nxt is None:
+            quote_char = "'" if in_single else '"'
+            fail(f"ERROR [line {line_num}]: unterminated {quote_char} quote in 'sh'.")
+            return None, line_num
+        line_num += 1
+        cur = nxt.rstrip("\r\n")
+        if not in_single:
+            while _has_line_continuation(cur):
+                sub_next = next(it, None)
+                if sub_next is None:
+                    break
+                line_num += 1
+                cur = cur[:-1] + sub_next.rstrip("\r\n")
+        parts.append(cur)
+        in_single, in_double = _update_sh_quote_state(cur, in_single, in_double)
+    return "\n".join(parts), line_num
+
 
 def _find_sh_heredocs(line: str) -> list[tuple[str, bool]]:
     """Find unquoted heredoc delimiters in a shell command line."""
@@ -324,6 +389,14 @@ def run_stream(stream: TextIO, *, save_undo: bool = True) -> int:
             sh_embedded = False
 
             m_raw = FIRST_TOKEN_RE.match(stripped)
+            if m_raw and m_raw.group(1) == "sh":
+                quoted_sh, line_num = _read_sh_quoted_lines(it, stripped, line_num)
+                if quoted_sh is None:
+                    return 1
+                stripped = quoted_sh
+                cmd_part = stripped
+                heredoc_match = HEREDOC_RE.search(stripped)
+                m_raw = FIRST_TOKEN_RE.match(stripped)
             if m_raw and m_raw.group(1) == "sh":
                 raw_sh = m_raw.group(2) or ""
                 sh_heredocs = _find_sh_heredocs(raw_sh)

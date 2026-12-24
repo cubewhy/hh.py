@@ -69,7 +69,7 @@ HEREDOC_RE = re.compile(
 FILE_HEADER_RE = re.compile(r"^FILE:\s*(.+?)\s*$")
 
 
-FIRST_TOKEN_RE = re.compile(r"^(\S+)(?:\s+(.*))?$")
+FIRST_TOKEN_RE = re.compile(r"^(\S+)(?:\s+(.*))?$", re.DOTALL)
 
 
 HASH_REF_RE = re.compile(r"^(\d+)#([0-9a-fA-F]+)$")
